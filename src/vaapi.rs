@@ -1,0 +1,375 @@
+use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
+
+use ash::vk;
+use wgpu::hal::{self, vulkan::Api};
+
+use crate::{Decoder, Error, ffi, video};
+
+pub(crate) const EXTENSIONS: [&std::ffi::CStr; 4] = [
+    ash::khr::external_memory_fd::NAME,
+    ash::ext::external_memory_dma_buf::NAME,
+    ash::ext::image_drm_format_modifier::NAME,
+    ash::ext::queue_family_foreign::NAME,
+];
+
+pub(crate) fn render_node(device: &wgpu::Device) -> Option<std::ffi::CString> {
+    let hal = unsafe { device.as_hal::<Api>() }?;
+    drm_render_node(
+        hal.shared_instance().raw_instance(),
+        hal.raw_physical_device(),
+    )
+}
+
+pub(crate) fn adapter_render_node(adapter: &wgpu::Adapter) -> Option<std::ffi::CString> {
+    let hal = unsafe { adapter.as_hal::<Api>() }?;
+    drm_render_node(
+        hal.shared_instance().raw_instance(),
+        hal.raw_physical_device(),
+    )
+}
+
+fn drm_render_node(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Option<std::ffi::CString> {
+    let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }.ok()?;
+    if !extensions
+        .iter()
+        .any(|ext| ext.extension_name_as_c_str().ok() == Some(ash::ext::physical_device_drm::NAME))
+    {
+        return None;
+    }
+    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+    unsafe {
+        instance.get_physical_device_properties2(
+            physical,
+            &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drm),
+        );
+    }
+    (drm.has_render != 0)
+        .then(|| std::ffi::CString::new(format!("/dev/dri/renderD{}", drm.render_minor)).ok())
+        .flatten()
+}
+
+struct Mapping(usize);
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { ffi::vp_free_frame(self.0 as *mut _) };
+    }
+}
+
+struct Allocation {
+    device: ash::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    _mapping: Mapping,
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_image(self.image, None);
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+pub(crate) struct Frame {
+    pub texture: wgpu::Texture,
+    image: vk::Image,
+}
+
+impl Frame {
+    pub(crate) fn import(
+        device: &wgpu::Device,
+        decoder: &Decoder,
+        info: ffi::FrameInfo,
+    ) -> Result<Option<Self>, Error> {
+        let Some(hal) = (unsafe { device.as_hal::<Api>() }) else {
+            return Ok(None);
+        };
+        if !EXTENSIONS
+            .iter()
+            .all(|ext| hal.enabled_device_extensions().contains(ext))
+        {
+            return Ok(None);
+        }
+        let mut frame = ffi::DmaBufFrame::default();
+        let mapped = unsafe { ffi::vp_vaapi_export(decoder.pointer(), &mut frame) };
+        if mapped.is_null() {
+            return Ok(None);
+        }
+        let mapping = Mapping(mapped as usize);
+        let Some(format) =
+            video::plane_format(device, info, frame.width, frame.height, frame.ten_bit != 0)
+        else {
+            return Ok(None);
+        };
+        let native_format = match format {
+            wgpu::TextureFormat::P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            _ => vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        };
+        let size = video::extent(frame.width, frame.height);
+        let (hal_desc, desc) = video::input_descriptors(size, format);
+        let allocation = import_memory(&hal, &frame, native_format, mapping)?;
+        let image = allocation.image;
+        let texture = unsafe {
+            hal.texture_from_raw(
+                image,
+                &hal_desc,
+                Some(Box::new(move || drop(allocation))),
+                hal::vulkan::TextureMemory::External,
+            )
+        };
+        drop(hal);
+        let texture = unsafe {
+            device.create_texture_from_hal::<Api>(texture, &desc, wgpu::TextureUses::RESOURCE)
+        };
+        Ok(Some(Self { texture, image }))
+    }
+
+    pub(crate) fn ownership_barrier(
+        &self,
+        device: &wgpu::Device,
+        acquire: bool,
+    ) -> Result<wgpu::CommandBuffer, Error> {
+        let hal = unsafe { device.as_hal::<Api>() }
+            .ok_or(Error::Hardware("VA-API import lost its Vulkan device"))?;
+        let raw = hal.raw_device();
+        let graphics = hal.queue_family_index();
+        let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
+        let general = vk::ImageLayout::GENERAL;
+        let sampled = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let (src_family, dst_family, old, new, src_stage, dst_stage, src_access, dst_access) =
+            if acquire {
+                (
+                    foreign,
+                    graphics,
+                    general,
+                    sampled,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                )
+            } else {
+                (
+                    graphics,
+                    foreign,
+                    sampled,
+                    general,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::empty(),
+                )
+            };
+        let barriers = [vk::ImageMemoryBarrier::default()
+            .src_queue_family_index(src_family)
+            .dst_queue_family_index(dst_family)
+            .old_layout(old)
+            .new_layout(new)
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)
+            .image(self.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                level_count: 1,
+                layer_count: 1,
+                ..Default::default()
+            })];
+        let mut encoder = device.create_command_encoder(&Default::default());
+        unsafe {
+            encoder.as_hal_mut::<Api, _, _>(|encoder| {
+                let encoder = encoder.ok_or(Error::Hardware("Vulkan encoder is unavailable"))?;
+                raw.cmd_pipeline_barrier(
+                    encoder.raw_handle(),
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+                Ok::<_, Error>(())
+            })?;
+        }
+        Ok(encoder.finish())
+    }
+}
+
+fn import_memory(
+    hal: &hal::vulkan::Device,
+    frame: &ffi::DmaBufFrame,
+    format: vk::Format,
+    mapping: Mapping,
+) -> Result<Allocation, Error> {
+    let instance = hal.shared_instance().raw_instance();
+    let physical = hal.raw_physical_device();
+    let raw = hal.raw_device();
+    let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let usage = vk::ImageUsageFlags::SAMPLED;
+    let flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+    let tiling = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
+    let view_formats = if frame.ten_bit != 0 {
+        [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM]
+    } else {
+        [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM]
+    };
+    let mut view_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+    let mut modifier_props = vk::DrmFormatModifierPropertiesListEXT::default();
+    unsafe {
+        instance.get_physical_device_format_properties2(
+            physical,
+            format,
+            &mut vk::FormatProperties2::default().push_next(&mut modifier_props),
+        );
+    }
+    if modifier_props.drm_format_modifier_count == 0 {
+        return Err(Error::Hardware(
+            "Vulkan exposes no DRM modifiers for this format",
+        ));
+    }
+    let mut modifiers = vec![
+        vk::DrmFormatModifierPropertiesEXT::default();
+        modifier_props.drm_format_modifier_count as usize
+    ];
+    modifier_props = vk::DrmFormatModifierPropertiesListEXT::default()
+        .drm_format_modifier_properties(&mut modifiers);
+    unsafe {
+        instance.get_physical_device_format_properties2(
+            physical,
+            format,
+            &mut vk::FormatProperties2::default().push_next(&mut modifier_props),
+        );
+    }
+    if !modifiers.iter().any(|modifier| {
+        modifier.drm_format_modifier == frame.modifier
+            && modifier.drm_format_modifier_plane_count == frame.plane_count
+            && modifier
+                .drm_format_modifier_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+    }) {
+        return Err(Error::Hardware(
+            "Vulkan cannot sample this VA-API DRM modifier",
+        ));
+    }
+
+    let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+        .drm_format_modifier(frame.modifier)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let mut external_info =
+        vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle_type);
+    let mut external_props = vk::ExternalImageFormatProperties::default();
+    let mut properties = vk::ImageFormatProperties2::default().push_next(&mut external_props);
+    unsafe {
+        instance.get_physical_device_image_format_properties2(
+            physical,
+            &vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(format)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(tiling)
+                .usage(usage)
+                .flags(flags)
+                .push_next(&mut view_list)
+                .push_next(&mut modifier_info)
+                .push_next(&mut external_info),
+            &mut properties,
+        )?;
+    }
+    let max = properties.image_format_properties.max_extent;
+    if frame.width > max.width
+        || frame.height > max.height
+        || !external_props
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+    {
+        return Err(Error::Hardware(
+            "VA-API image cannot be imported as sampled Vulkan memory",
+        ));
+    }
+    let planes: Vec<_> = frame
+        .offsets
+        .iter()
+        .zip(&frame.pitches)
+        .take(frame.plane_count as usize)
+        .map(|(&offset, &pitch)| {
+            vk::SubresourceLayout::default()
+                .offset(offset)
+                .row_pitch(pitch)
+        })
+        .collect();
+    let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+        .drm_format_modifier(frame.modifier)
+        .plane_layouts(&planes);
+    let mut external_image = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
+    let image = unsafe {
+        raw.create_image(
+            &vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: frame.width,
+                    height: frame.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(tiling)
+                .usage(usage)
+                .flags(flags)
+                .push_next(&mut view_list)
+                .push_next(&mut explicit)
+                .push_next(&mut external_image),
+            None,
+        )?
+    };
+    let mut allocation = Allocation {
+        device: raw.clone(),
+        image,
+        memory: vk::DeviceMemory::null(),
+        _mapping: mapping,
+    };
+    let requirements = unsafe { raw.get_image_memory_requirements(image) };
+    if requirements.size > frame.size {
+        return Err(Error::Hardware(
+            "VA-API DMA-BUF is smaller than the Vulkan image",
+        ));
+    }
+
+    // Vulkan takes ownership only of the duplicated fd and only on success.
+    let fd = unsafe { BorrowedFd::borrow_raw(frame.fd) }
+        .try_clone_to_owned()
+        .map_err(|error| Error::Graphics(format!("duplicating VA-API DMA-BUF: {error}")))?;
+    let external_fd = ash::khr::external_memory_fd::Device::new(instance, raw);
+    let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+    unsafe { external_fd.get_memory_fd_properties(handle_type, fd.as_raw_fd(), &mut fd_props) }?;
+    let choices = requirements.memory_type_bits & fd_props.memory_type_bits;
+    if choices == 0 {
+        return Err(Error::Hardware(
+            "VA-API DMA-BUF has no compatible Vulkan memory type",
+        ));
+    }
+    let mut import = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(handle_type)
+        .fd(fd.as_raw_fd());
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    allocation.memory = unsafe {
+        raw.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(frame.size)
+                .memory_type_index(choices.trailing_zeros())
+                .push_next(&mut import)
+                .push_next(&mut dedicated),
+            None,
+        )?
+    };
+    let _ = fd.into_raw_fd();
+    unsafe { raw.bind_image_memory(image, allocation.memory, 0) }?;
+    Ok(allocation)
+}

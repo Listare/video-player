@@ -27,7 +27,7 @@ use std::{
 };
 use tracing::{info, warn};
 use video_player::iced::VideoWidget;
-use video_player::{HardwareAcceleration, HardwareBackend, HttpOptions, Player, PlayerOptions};
+use video_player::{HardwareAcceleration, HardwareBackend, InputOptions, Player, PlayerOptions};
 
 const SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
@@ -48,6 +48,17 @@ fn parse_header(input: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.trim_matches([' ', '\t']).to_owned()))
 }
 
+fn parse_option(input: &str) -> Result<(String, String), String> {
+    let (name, value) = input
+        .split_once('=')
+        .ok_or("expected an option in NAME=VALUE form")?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("expected an option in NAME=VALUE form".into());
+    }
+    Ok((name.to_owned(), value.to_owned()))
+}
+
 #[derive(Parser)]
 #[command(
     after_help = "Controls: Space play/pause · ↑/↓ volume · [/] speed · 0 reset speed · ←/→ seek 5s · Shift+←/→ seek 30s · Home restart · Esc quit"
@@ -64,6 +75,9 @@ struct Cli {
     /// Additional HTTP header, repeat for each field.
     #[arg(long = "header", value_name = "NAME: VALUE", value_parser = parse_header)]
     headers: Vec<(String, String)>,
+    /// Additional FFmpeg input option, repeat for each option, such as probesize=4194304.
+    #[arg(long = "option", value_name = "NAME=VALUE", value_parser = parse_option)]
+    ffmpeg_options: Vec<(String, String)>,
     #[arg(long)]
     mute: bool,
     /// Try hardware decoders only, allowing GPU readback.
@@ -86,7 +100,8 @@ fn main() -> iced::Result {
         .init();
     let args = Cli::parse();
     let source = args.source;
-    let http = HttpOptions {
+    let media = InputOptions {
+        options: args.ffmpeg_options,
         referer: args.referer,
         user_agent: args.user_agent,
         headers: args.headers,
@@ -107,7 +122,7 @@ fn main() -> iced::Result {
     };
     let input = compositor::Input {
         source: source.clone(),
-        http,
+        media,
         options,
     };
     compositor::run(input, || {

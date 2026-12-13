@@ -93,7 +93,13 @@ pub(crate) struct InputCounters {
 
 unsafe extern "C" {
     pub fn vp_init(log_sink: Option<extern "C" fn(c_int, *const c_char)>) -> c_int;
-    pub fn vp_probe(out: *mut *mut c_void, source: *const c_char, headers: *const c_char) -> c_int;
+    pub fn vp_probe(
+        out: *mut *mut c_void,
+        source: *const c_char,
+        names: *const *const c_char,
+        values: *const *const c_char,
+        count: usize,
+    ) -> c_int;
     pub fn vp_media_info(decoder: *const c_void, info: *mut MediaInfo);
     pub fn vp_platform_available(platform: c_int, device: *const c_char) -> c_int;
     pub fn vp_start(

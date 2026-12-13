@@ -14,7 +14,7 @@ use std::{
 };
 use tracing::{error, info, warn};
 use video_player::{
-    DecodeMethod, HardwareAcceleration, HardwareBackend, HttpOptions, MediaInput, Player,
+    DecodeMethod, HardwareAcceleration, HardwareBackend, InputOptions, MediaInput, Player,
     PlayerOptions, VideoFrame, wgpu,
 };
 use video_player::{VideoPassLayout, VideoRect, VideoRenderer};
@@ -44,6 +44,17 @@ fn parse_header(input: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.trim_matches([' ', '\t']).to_owned()))
 }
 
+fn parse_option(input: &str) -> Result<(String, String), String> {
+    let (name, value) = input
+        .split_once('=')
+        .ok_or("expected an option in NAME=VALUE form")?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("expected an option in NAME=VALUE form".into());
+    }
+    Ok((name.to_owned(), value.to_owned()))
+}
+
 #[derive(Parser)]
 #[command(
     after_help = "Controls: Space play/pause · ↑/↓ volume · [/] speed · 0 reset speed · ←/→ seek 5s · Shift+←/→ seek 30s · Home restart · Esc quit"
@@ -60,6 +71,9 @@ struct Cli {
     /// Additional HTTP header, repeat for each field.
     #[arg(long = "header", value_name = "NAME: VALUE", value_parser = parse_header)]
     headers: Vec<(String, String)>,
+    /// Additional FFmpeg input option, repeat for each option, such as probesize=4194304.
+    #[arg(long = "option", value_name = "NAME=VALUE", value_parser = parse_option)]
+    ffmpeg_options: Vec<(String, String)>,
     #[arg(long)]
     mute: bool,
     /// Try hardware decoders only, allowing GPU readback.
@@ -84,7 +98,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let mut app = App {
         source: args.source,
-        http: HttpOptions {
+        media: InputOptions {
+            options: args.ffmpeg_options,
             referer: args.referer,
             user_agent: args.user_agent,
             headers: args.headers,
@@ -127,7 +142,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 struct App {
     source: PathBuf,
-    http: HttpOptions,
+    media: InputOptions,
     options: PlayerOptions,
     state: Option<State>,
     error: Option<Box<dyn Error>>,
@@ -164,7 +179,7 @@ impl ApplicationHandler for App {
         if self.state.is_some() {
             return;
         }
-        match start(&self.source, &self.http, self.options, event_loop) {
+        match start(&self.source, &self.media, self.options, event_loop) {
             Ok(mut state) => {
                 state.refresh_title();
                 state.window.request_redraw();
@@ -313,7 +328,7 @@ fn select_player<'a>(
 
 fn start(
     source: &Path,
-    http: &HttpOptions,
+    media: &InputOptions,
     options: PlayerOptions,
     event_loop: &ActiveEventLoop,
 ) -> Result<State, Box<dyn Error>> {
@@ -364,7 +379,7 @@ fn start(
             },
         ))?]
     };
-    let input = MediaInput::open_with_http_options(source, http)?;
+    let input = MediaInput::open_with_options(source, media)?;
     info!(video = ?input.video(), "Probed video stream");
     let (mut player, adapter) = select_player(input, &adapters, options)?;
     let size = window.inner_size();

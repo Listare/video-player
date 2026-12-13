@@ -518,13 +518,16 @@ int vp_init(void (*sink)(int, const char *)) {
     return avformat_network_init();
 }
 
-int vp_probe(Decoder **out, const char *source, const char *headers) {
+int vp_probe(Decoder **out, const char *source, const char *const *names,
+             const char *const *values, size_t count) {
     Decoder *decoder = calloc(1, sizeof(*decoder));
     if (!decoder)
         return AVERROR(ENOMEM);
     decoder->stream[0] = decoder->stream[1] = decoder->active = -1;
     AVDictionary *options = NULL;
-    int result = headers ? av_dict_set(&options, "headers", headers, 0) : 0;
+    int result = 0;
+    for (size_t index = 0; index < count && result >= 0; index++)
+        result = av_dict_set(&options, names[index], values[index], 0);
     if (result >= 0)
         result = avformat_open_input(&decoder->input, source, NULL, &options);
     av_dict_free(&options);

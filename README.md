@@ -57,7 +57,7 @@ cargo run --features tracing --example play -- video.mp4 --hw-backend d3d12 --re
 
 播放器也接受带协议的 URL。可用的协议取决于安装的 FFmpeg 构建，例如 HTTP、HTTPS 和 RTSP。网络流能否快进或快退取决于流和服务端是否支持定位。
 
-### 自定义 HTTP 请求头
+### 输入选项与 HTTP 请求头
 
 ```sh
 cargo run --features tracing --example play -- \
@@ -65,10 +65,42 @@ cargo run --features tracing --example play -- \
   --user-agent 'MyPlayer/1.0' \
   --header 'Authorization: Bearer TOKEN' \
   --header 'X-Client: desktop' \
+  --option probesize=4194304 \
+  --option reconnect=1 \
   'https://example.com/video.m3u8'
 ```
 
-`--header` 可重复使用，格式为 `名称: 值`。通过 `--header` 显式设置的 Referer 或 User-Agent 优先于对应的独立参数。库调用方可以构造 `HttpOptions`，用 `MediaInput::open_with_http_options(source, &http)` 打开输入，再探测或播放。FFmpeg 从打开输入的第一条 HTTP 请求开始使用这些字段。
+`--header` 可重复使用，格式为 `名称: 值`；`--option` 可重复使用，格式为 `名称=值`。通过 `--header` 显式设置的 Referer 或 User-Agent 优先于对应的独立参数。
+
+`InputOptions::options` 里的键值对会原样传入 FFmpeg 的 `avformat_open_input`，由 FFmpeg 分发给声明该键的层：协议选项（`headers`、`user_agent`、`rw_timeout`、`reconnect`、`reconnect_streamed`、`reconnect_delay_max`）先到 URL/HTTP 层，解复用选项（`probesize`、`analyzeduration`、`fflags`、`max_delay`、`format_whitelist`）到 `AVFormatContext`。FFmpeg 会移除已消费的键，因此没有层声明的键被忽略而不会报错；同名键以最后设置的值为准。`movflags` 属于输出侧选项，本库只读，传入不会生效。解码器选项（`avcodec_open2`）和硬解设备选项（`av_hwdevice_ctx_create`）不属于这个字典，目前没有暴露。
+
+```rust,ignore
+use std::time::Duration;
+use video_player::{InputOptions, MediaInput};
+
+let options = InputOptions::new()
+    .with_option("probesize", (4 << 20).to_string())
+    .with_timeout(Duration::from_secs(10)) // rw_timeout，微秒
+    .with_reconnect(true)
+    .with_flag("discardcorrupt") // 追加到 fflags
+    .with_user_agent("MyPlayer/1.0")
+    .with_header("Authorization", "Bearer TOKEN");
+let mut input = MediaInput::open_with_options("https://example.com/video.m3u8", &options)?;
+```
+
+| 封装方法 | 设置的选项 | 单位 |
+| --- | --- | --- |
+| `with_option` | 任意键值，其余需求都通过它传入 | 原样 |
+| `with_timeout` | `rw_timeout` | 微秒，所有协议通用 |
+| `with_reconnect` | `reconnect`、`reconnect_streamed` | `1` / `0` |
+| `with_reconnect_delay_max` | `reconnect_delay_max` | 秒 |
+| `with_probesize` | `probesize` | 字节 |
+| `with_analyzeduration` | `analyzeduration` | 微秒 |
+| `with_flag` | 追加 `+名称` 到 `fflags` | — |
+| `with_protocol_whitelist` | `protocol_whitelist` | — |
+| `with_referer`、`with_user_agent`、`with_header` | 折叠进 `headers` | — |
+
+`referer`、`user_agent`、`headers` 三个字段折叠为一条 `headers` 选项，显式写在该字段列表里的 Referer 或 User-Agent 优先于独立参数；若 `options` 里已经有 `headers` 键，则这三个字段不再折叠，显式键生效。FFmpeg 从打开输入的第一条 HTTP 请求开始使用这些选项，重试和再次探测沿用同一个输入。
 
 ## 处理 FFmpeg 错误
 

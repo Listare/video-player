@@ -5,7 +5,7 @@ use iced_widget::{
 };
 use std::{cell::RefCell, error::Error, path::PathBuf};
 use tracing::info;
-use video_player::{HttpOptions, MediaInput, Player, PlayerOptions, wgpu};
+use video_player::{InputOptions, MediaInput, Player, PlayerOptions, wgpu};
 
 use crate::support;
 
@@ -19,7 +19,7 @@ thread_local! {
 #[derive(Clone)]
 pub struct Input {
     pub source: PathBuf,
-    pub http: HttpOptions,
+    pub media: InputOptions,
     pub options: PlayerOptions,
 }
 
@@ -62,7 +62,7 @@ impl Compositor {
         let adapters =
             support::surface_adapters(&instance, &surface, backends, input.options).await?;
         let descriptor = wgpu::DeviceDescriptor::default();
-        let prepared = match MediaInput::open_with_http_options(&input.source, &input.http) {
+        let prepared = match MediaInput::open_with_options(&input.source, &input.media) {
             Ok(media) => {
                 info!(video = ?media.video(), "Probed video stream");
                 support::select_player(media, &adapters, &descriptor, input.options).await

@@ -18,7 +18,7 @@ mod vulkan;
 
 pub use error::{Error, FfmpegErrorKind, HttpErrorKind};
 pub use media::{
-    DecodeMethod, HttpOptions, MediaInput, PrepareError, PreparedPlayer, VideoStreamInfo,
+    DecodeMethod, InputOptions, MediaInput, PrepareError, PreparedPlayer, VideoStreamInfo,
 };
 pub use playback::{InputStats, PlaybackInfo, PlaybackStatus, VideoFrameInfo};
 pub use present::{VideoDraw, VideoPassLayout, VideoRect, VideoRenderer};

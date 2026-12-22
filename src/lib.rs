@@ -802,9 +802,11 @@ impl Player {
     fn update_inner(&mut self) -> Result<Option<VideoFrame>, Error> {
         let saved = self.seek_frame.take();
         let mut ready = self.take_due_frame().or(saved);
+        let playing = self.is_playing() && !self.seeking;
         let horizon = self.position().saturating_add(self.options.buffer_ahead);
         for _ in 0..64 {
-            if self.eof
+            if (playing && ready.is_some())
+                || self.eof
                 || self.decoded.len() >= self.options.buffered_frames.get()
                 || self
                     .decoded
@@ -814,7 +816,7 @@ impl Player {
             {
                 break;
             }
-            if let Some(frame) = self.decode_next()? {
+            if let Some(frame) = self.decode_next(playing)? {
                 self.decoded.push_back(frame);
                 if let Some(due) = self.take_due_frame() {
                     ready = Some(due);
@@ -835,7 +837,7 @@ impl Player {
         Ok(ready)
     }
 
-    fn decode_next(&mut self) -> Result<Option<VideoFrame>, Error> {
+    fn decode_next(&mut self, playing: bool) -> Result<Option<VideoFrame>, Error> {
         let mut info = ffi::FrameInfo::default();
         match ffmpeg(unsafe { ffi::vp_next(self.decoder.pointer(), &mut info) })? {
             0 => {
@@ -856,6 +858,15 @@ impl Player {
                     Duration::from_micros(info.pts.max(0) as u64)
                 };
                 self.next_video_pts = position.saturating_add(duration);
+                self.decoded_video_frames += 1;
+                // Decode every packet to keep references intact, but skip pixel
+                // conversion when this frame has already missed its display interval.
+                if playing
+                    && self.delivered_video_frames > 0
+                    && self.next_video_pts <= self.position()
+                {
+                    return Ok(None);
+                }
                 let (texture, path) = self.renderer.render(
                     &self.decoder,
                     info,
@@ -870,7 +881,6 @@ impl Player {
                     recycler: Some(self.renderer.recycler()),
                 };
                 self.last_decoded_frame = Some(frame.info());
-                self.decoded_video_frames += 1;
                 return Ok(Some(frame));
             }
             2 => self.enqueue_audio(Some(info.pts))?,
@@ -882,7 +892,7 @@ impl Player {
     fn prepare_first_frame(&mut self) -> Result<(), Error> {
         unsafe { ffi::vp_begin_first_frame(self.decoder.pointer()) };
         while !self.eof {
-            if let Some(frame) = self.decode_next()? {
+            if let Some(frame) = self.decode_next(false)? {
                 if !frame.path.is_zero_copy() {
                     // write_texture defers GPU upload until a submission.
                     self.renderer.submit_and_wait(std::iter::empty())?;

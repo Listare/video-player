@@ -3,7 +3,9 @@ use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 use ash::vk;
 use wgpu::hal::{self, vulkan::Api};
 
-use crate::{Decoder, Error, ffi, video};
+use video_player_core::{Decoder, Error, FrameInfo, VaapiExport};
+
+use crate::{compat, video};
 
 pub(crate) const EXTENSIONS: [&std::ffi::CStr; 4] = [
     ash::khr::external_memory_fd::NAME,
@@ -51,19 +53,11 @@ fn drm_render_node(
         .flatten()
 }
 
-struct Mapping(usize);
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        unsafe { ffi::vp_free_frame(self.0 as *mut _) };
-    }
-}
-
 struct Allocation {
     device: ash::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
-    _mapping: Mapping,
+    _export: Option<VaapiExport>,
 }
 
 impl Drop for Allocation {
@@ -85,8 +79,8 @@ pub(crate) struct Frame {
 impl Frame {
     pub(crate) fn import(
         device: &wgpu::Device,
-        decoder: &Decoder,
-        info: ffi::FrameInfo,
+        decoder: &mut Decoder,
+        info: FrameInfo,
     ) -> Result<Option<Self>, Error> {
         let Some(hal) = (unsafe { device.as_hal::<Api>() }) else {
             return Ok(None);
@@ -97,25 +91,32 @@ impl Frame {
         {
             return Ok(None);
         }
-        let mut frame = ffi::DmaBufFrame::default();
-        let mapped = unsafe { ffi::vp_vaapi_export(decoder.pointer(), &mut frame) };
-        if mapped.is_null() {
-            return Ok(None);
-        }
-        let mapping = Mapping(mapped as usize);
-        let Some(format) =
-            video::plane_format(device, info, frame.width, frame.height, frame.ten_bit != 0)
-        else {
+        let export = match decoder.vaapi_export() {
+            Some(export) => export,
+            None => return Ok(None),
+        };
+        let Some(format) = video::plane_format(
+            device,
+            info,
+            export.frame.width,
+            export.frame.height,
+            export.frame.ten_bit != 0,
+        ) else {
             return Ok(None);
         };
         let native_format = match format {
             wgpu::TextureFormat::P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
             _ => vk::Format::G8_B8R8_2PLANE_420_UNORM,
         };
-        let size = video::extent(frame.width, frame.height);
+        let size = video::extent(export.frame.width, export.frame.height);
         let (hal_desc, desc) = video::input_descriptors(size, format);
-        let allocation = import_memory(&hal, &frame, native_format, mapping)?;
+        let allocation = import_memory(&hal, export, native_format)?;
         let image = allocation.image;
+        #[cfg(wgpu_27)]
+        let texture = unsafe {
+            hal.texture_from_raw(image, &hal_desc, Some(Box::new(move || drop(allocation))))
+        };
+        #[cfg(wgpu_30)]
         let texture = unsafe {
             hal.texture_from_raw(
                 image,
@@ -126,7 +127,12 @@ impl Frame {
         };
         drop(hal);
         let texture = unsafe {
-            device.create_texture_from_hal::<Api>(texture, &desc, wgpu::TextureUses::RESOURCE)
+            compat::create_texture_from_hal::<Api>(
+                device,
+                texture,
+                &desc,
+                wgpu::TextureUses::RESOURCE,
+            )
         };
         Ok(Some(Self { texture, image }))
     }
@@ -203,10 +209,10 @@ impl Frame {
 
 fn import_memory(
     hal: &hal::vulkan::Device,
-    frame: &ffi::DmaBufFrame,
+    export: VaapiExport,
     format: vk::Format,
-    mapping: Mapping,
 ) -> Result<Allocation, Error> {
+    let frame = &export.frame;
     let instance = hal.shared_instance().raw_instance();
     let physical = hal.raw_physical_device();
     let raw = hal.raw_device();
@@ -333,7 +339,7 @@ fn import_memory(
         device: raw.clone(),
         image,
         memory: vk::DeviceMemory::null(),
-        _mapping: mapping,
+        _export: None,
     };
     let requirements = unsafe { raw.get_image_memory_requirements(image) };
     if requirements.size > frame.size {
@@ -371,5 +377,6 @@ fn import_memory(
     };
     let _ = fd.into_raw_fd();
     unsafe { raw.bind_image_memory(image, allocation.memory, 0) }?;
+    allocation._export = Some(export);
     Ok(allocation)
 }

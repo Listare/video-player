@@ -1,7 +1,9 @@
 use std::error::Error;
 use tracing::{info, warn};
-use video_player::{
-    DecodeMethod, HardwareAcceleration, HardwareBackend, MediaInput, Player, PlayerOptions, wgpu,
+
+use crate::backend::{
+    self, DecodeMethod, Error as PlayerError, HardwareAcceleration, HardwareBackend, MediaInput,
+    Player, PlayerOptions, wgpu,
 };
 
 pub fn backends(options: PlayerOptions) -> wgpu::Backends {
@@ -21,7 +23,7 @@ pub async fn surface_adapters(
     if options.hardware_backend == HardwareBackend::Auto
         && options.hardware != HardwareAcceleration::Disabled
     {
-        let mut adapters = instance.enumerate_adapters(backends).await;
+        let mut adapters = backend::enumerate_adapters(instance, backends).await;
         adapters.retain(|adapter| adapter.is_surface_supported(surface));
         adapters.sort_by_key(|adapter| match adapter.get_info().device_type {
             wgpu::DeviceType::DiscreteGpu => 0,
@@ -78,7 +80,7 @@ pub async fn select_player<'a>(
     adapters: &'a [wgpu::Adapter],
     descriptor: &wgpu::DeviceDescriptor<'_>,
     options: PlayerOptions,
-) -> Result<(Player, &'a wgpu::Adapter), video_player::Error> {
+) -> Result<(Player, &'a wgpu::Adapter), PlayerError> {
     let mut candidates: Vec<_> = adapters
         .iter()
         .flat_map(|adapter| {
@@ -98,7 +100,7 @@ pub async fn select_player<'a>(
         },
     });
 
-    let mut last_error = video_player::Error::Hardware("no decoder matches the requested options");
+    let mut last_error = PlayerError::Hardware("no decoder matches the requested options");
     for (adapter, method) in candidates {
         let name = adapter.get_info().name;
         info!(adapter = %name, ?method, "Trying decoder");

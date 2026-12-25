@@ -1,15 +1,6 @@
-use std::{
-    ffi::{CStr, CString, c_char, c_void},
-    path::Path,
-    ptr::{self, NonNull},
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{ffi::CString, path::Path, time::Duration};
 
-use crate::{
-    Decoder, Error, HardwareAcceleration, HardwareBackend, Player, PlayerOptions, VideoFrame, ffi,
-    ffmpeg, ffmpeg_log, media_source,
-};
+use crate::{Decoder, Error, HardwareAcceleration, HardwareBackend, PlayerOptions};
 
 /// Metadata for the video stream selected by FFmpeg during probing.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,6 +9,26 @@ pub struct VideoStreamInfo {
     pub codec: String,
     pub profile: Option<String>,
     pub dimensions: Option<(u32, u32)>,
+}
+
+/// Decoder capabilities reported by the FFmpeg shim for one input.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DecodeCapabilities {
+    pub software: bool,
+    pub vulkan: bool,
+    pub vaapi: bool,
+    pub d3d12: bool,
+}
+
+impl DecodeCapabilities {
+    fn from_bits(bits: u32) -> Self {
+        Self {
+            software: bits & 1 != 0,
+            vulkan: bits & (1 << 1) != 0,
+            vaapi: bits & (1 << 2) != 0,
+            d3d12: bits & (1 << 3) != 0,
+        }
+    }
 }
 
 /// A playback policy for one decoder backend.
@@ -174,42 +185,45 @@ impl InputOptions {
     pub fn with_protocol_whitelist(self, protocols: impl Into<String>) -> Self {
         self.with_option("protocol_whitelist", protocols)
     }
+}
 
-    fn option_pairs(&self) -> Result<Vec<(CString, CString)>, Error> {
-        let mut pairs = Vec::with_capacity(self.options.len() + 1);
-        // An explicit `headers` option wins over the header fields.
-        if !self.options.iter().any(|(name, _)| name == "headers") {
-            let headers = self.headers_block()?;
-            if !headers.is_empty() {
-                pairs.push((cstring("headers")?, cstring(&headers)?));
-            }
+pub(crate) fn option_pairs(options: &InputOptions) -> Result<Vec<(CString, CString)>, Error> {
+    let mut pairs = Vec::with_capacity(options.options.len() + 1);
+    // An explicit `headers` option wins over the header fields.
+    if !options.options.iter().any(|(name, _)| name == "headers") {
+        let headers = headers_block(options)?;
+        if !headers.is_empty() {
+            pairs.push((cstring("headers")?, cstring(&headers)?));
         }
-        for (name, value) in &self.options {
-            if name.is_empty() {
-                return Err(Error::Configuration("empty FFmpeg option name"));
-            }
-            pairs.push((cstring(name)?, cstring(value)?));
-        }
-        Ok(pairs)
     }
+    for (name, value) in &options.options {
+        if name.is_empty() {
+            return Err(Error::Configuration("empty FFmpeg option name"));
+        }
+        pairs.push((cstring(name)?, cstring(value)?));
+    }
+    Ok(pairs)
+}
 
-    fn headers_block(&self) -> Result<String, Error> {
-        let mut lines = String::new();
-        for (name, value) in &self.headers {
+fn headers_block(options: &InputOptions) -> Result<String, Error> {
+    let mut lines = String::new();
+    for (name, value) in &options.headers {
+        append_header(&mut lines, name, value)?;
+    }
+    for (name, value) in [
+        ("Referer", &options.referer),
+        ("User-Agent", &options.user_agent),
+    ] {
+        if let Some(value) = value
+            && !options
+                .headers
+                .iter()
+                .any(|(field, _)| field.eq_ignore_ascii_case(name))
+        {
             append_header(&mut lines, name, value)?;
         }
-        for (name, value) in [("Referer", &self.referer), ("User-Agent", &self.user_agent)] {
-            if let Some(value) = value
-                && !self
-                    .headers
-                    .iter()
-                    .any(|(field, _)| field.eq_ignore_ascii_case(name))
-            {
-                append_header(&mut lines, name, value)?;
-            }
-        }
-        Ok(lines)
     }
+    Ok(lines)
 }
 
 fn cstring(text: &str) -> Result<CString, Error> {
@@ -246,45 +260,49 @@ fn append_header(lines: &mut String, name: &str, value: &str) -> Result<(), Erro
     Ok(())
 }
 
-/// An open demuxer that can be handed to the player after examining the stream.
-#[derive(Debug)]
+pub(crate) fn media_source(source: &Path) -> Result<CString, Error> {
+    if let Some(url) = source.to_str()
+        && let Some((scheme, _)) = url.split_once("://")
+        && scheme.len() > 1
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return CString::new(url).map_err(|_| Error::Configuration("URL contains NUL"));
+    }
+
+    let path = source.canonicalize()?;
+    if !path.is_file() {
+        return Err(Error::Configuration(
+            "media input must be a regular local file",
+        ));
+    }
+    let path = path
+        .to_str()
+        .ok_or(Error::Configuration("path must be UTF-8"))?;
+    CString::new(path).map_err(|_| Error::Configuration("path contains NUL"))
+}
+
+pub(crate) struct StreamMetadata {
+    pub video: VideoStreamInfo,
+    pub methods: u32,
+}
+
+/// An open demuxer holding the probed stream metadata and decoder context.
 pub struct MediaInput {
-    pub(crate) decoder: Decoder,
-    pub(crate) video: VideoStreamInfo,
-    methods: u32,
+    decoder: Decoder,
+    video: VideoStreamInfo,
+    capabilities: DecodeCapabilities,
 }
 
-/// A paused player whose first video frame has already been decoded and rendered.
-pub struct PreparedPlayer {
-    player: Player,
-}
-
-impl PreparedPlayer {
-    /// Access the paused player and its GPU device while displaying the preview.
-    pub fn player(&self) -> &Player {
-        &self.player
+impl std::fmt::Debug for MediaInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaInput")
+            .field("video", &self.video)
+            .field("capabilities", &self.capabilities)
+            .finish_non_exhaustive()
     }
-
-    pub fn first_frame(&self) -> &VideoFrame {
-        self.player
-            .decoded
-            .front()
-            .expect("a prepared player has its first frame")
-    }
-
-    /// The prepared frame remains queued for normal playback.
-    pub fn into_player(self) -> Player {
-        self.player
-    }
-}
-
-/// A failed preparation and the still-open input that can be tried again.
-#[derive(Debug, thiserror::Error)]
-#[error("could not prepare first video frame: {error}")]
-pub struct PrepareError {
-    #[source]
-    pub error: Error,
-    pub input: MediaInput,
 }
 
 impl MediaInput {
@@ -301,48 +319,12 @@ impl MediaInput {
         source: impl AsRef<Path>,
         options: &InputOptions,
     ) -> Result<Self, Error> {
-        let source = media_source(source.as_ref())?;
-        let pairs = options.option_pairs()?;
-        let names: Vec<*const c_char> = pairs.iter().map(|(name, _)| name.as_ptr()).collect();
-        let values: Vec<*const c_char> = pairs.iter().map(|(_, value)| value.as_ptr()).collect();
-        static FFMPEG_INIT: OnceLock<i32> = OnceLock::new();
-        ffmpeg(*FFMPEG_INIT.get_or_init(|| unsafe { ffi::vp_init(ffmpeg_log::SINK) }))?;
-
-        let mut native: *mut c_void = ptr::null_mut();
-        ffmpeg(unsafe {
-            ffi::vp_probe(
-                &mut native,
-                source.as_ptr(),
-                names.as_ptr(),
-                values.as_ptr(),
-                pairs.len(),
-            )
-        })?;
-        let decoder = Decoder(NonNull::new(native).expect("FFmpeg probe returned an open demuxer"));
-        let mut info = ffi::MediaInfo::default();
-        unsafe { ffi::vp_media_info(decoder.pointer(), &mut info) };
-        let string = |field: *const c_char| {
-            if field.is_null() {
-                None
-            } else {
-                // FFmpeg returns a static name for the codec and profile.
-                Some(
-                    unsafe { CStr::from_ptr(field) }
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            }
-        };
-        let dimensions =
-            (info.width > 0 && info.height > 0).then_some((info.width as u32, info.height as u32));
+        let decoder = Decoder::open(source.as_ref(), options)?;
+        let metadata = decoder.metadata();
         Ok(Self {
             decoder,
-            methods: info.methods,
-            video: VideoStreamInfo {
-                codec: string(info.codec).unwrap_or_else(|| "unknown".into()),
-                profile: string(info.profile),
-                dimensions,
-            },
+            video: metadata.video,
+            capabilities: DecodeCapabilities::from_bits(metadata.methods),
         })
     }
 
@@ -354,128 +336,25 @@ impl MediaInput {
         self.decoder.duration()
     }
 
-    /// Create the selected decoder and try to render its first video frame.
-    /// On failure the returned input can be used to try another method. The
-    /// demuxer retains up to 4096 packets or 64 MiB of packet payload for
-    /// replay, including the last packet read before the byte limit.
-    ///
-    /// Packet reads during first-frame preparation are synchronous, like
-    /// [Player::update]. Success verifies the first frame's actual path.
-    ///
-    /// # Safety
-    ///
-    /// With Vulkan Video, serialize queue submissions with player updates and
-    /// destruction as described by [Player::open_vulkan].
-    pub async unsafe fn prepare(
-        self,
-        method: DecodeMethod,
-        adapter: &wgpu::Adapter,
-        descriptor: &wgpu::DeviceDescriptor<'_>,
-        options: PlayerOptions,
-    ) -> Result<PreparedPlayer, PrepareError> {
-        let options = method.apply(options);
-        let gpu = match Player::request_input_device(&self, adapter, descriptor, options).await {
-            Ok(gpu) => gpu,
-            Err(error) => return Err(PrepareError { error, input: self }),
-        };
-        let audio = match Player::start_decoder(
-            &self.decoder,
-            &gpu.device,
-            options,
-            gpu.decode_config.as_ref(),
-            gpu.platform,
-        ) {
-            Ok(audio) => audio,
-            Err(error) => {
-                unsafe { ffi::vp_reset(self.decoder.pointer()) };
-                return Err(PrepareError { error, input: self });
-            }
-        };
-        let Self {
-            decoder,
-            video,
-            methods,
-        } = self;
-        let mut player = Player::from_started(
-            decoder,
-            video,
-            &gpu.device,
-            &gpu.queue,
-            options,
-            gpu.decode_config,
-            audio,
-        );
-        match player.prepare_first_frame() {
-            Ok(()) => Ok(PreparedPlayer { player }),
-            Err(error) => {
-                // Close the failed decoder before its wgpu device is dropped.
-                unsafe { ffi::vp_reset(player.decoder.pointer()) };
-                let Player { decoder, video, .. } = player;
-                Err(PrepareError {
-                    error,
-                    input: Self {
-                        decoder,
-                        video,
-                        methods,
-                    },
-                })
-            }
-        }
+    pub fn capabilities(&self) -> DecodeCapabilities {
+        self.capabilities
     }
 
-    /// Return decoder candidates for this stream and adapter, in order of
-    /// preference. Final profile negotiation and texture import can fail
-    /// during playback, even for a method listed here.
-    pub fn decode_methods(&self, adapter: &wgpu::Adapter) -> Vec<DecodeMethod> {
-        let mut methods = Vec::new();
-        let software = self.methods & 1 != 0;
-        let vulkan = self.methods & (1 << 1) != 0;
-        if vulkan && crate::vulkan::supports_codec(adapter, &self.video.codec) {
-            methods.push(DecodeMethod::VulkanVideo);
-        }
-        #[cfg(target_os = "linux")]
-        if self.methods & (1 << 2) != 0 {
-            let default_device = platform_available(1, ptr::null());
-            if crate::vulkan::supports_vaapi(adapter) {
-                let node = crate::vaapi::adapter_render_node(adapter);
-                let available = node
-                    .as_ref()
-                    .map_or(default_device, |node| platform_available(1, node.as_ptr()));
-                if available {
-                    methods.push(DecodeMethod::Vaapi {
-                        allow_readback: false,
-                    });
-                }
-            }
-            if default_device {
-                methods.push(DecodeMethod::Vaapi {
-                    allow_readback: true,
-                });
-            }
-        }
-        #[cfg(windows)]
-        if self.methods & (1 << 3) != 0 && platform_available(2, ptr::null()) {
-            if adapter.get_info().backend == wgpu::Backend::Dx12
-                && !crate::video::planar_features(adapter).is_empty()
-            {
-                methods.push(DecodeMethod::D3d12 {
-                    allow_readback: false,
-                });
-            }
-            methods.push(DecodeMethod::D3d12 {
-                allow_readback: true,
-            });
-        }
-        if software {
-            methods.push(DecodeMethod::Software);
-        }
-        methods
+    pub fn into_parts(self) -> (Decoder, VideoStreamInfo, DecodeCapabilities) {
+        (self.decoder, self.video, self.capabilities)
     }
-}
 
-#[cfg(any(target_os = "linux", windows))]
-fn platform_available(platform: i32, device: *const c_char) -> bool {
-    unsafe { ffi::vp_platform_available(platform, device) != 0 }
+    pub fn from_parts(
+        decoder: Decoder,
+        video: VideoStreamInfo,
+        capabilities: DecodeCapabilities,
+    ) -> Self {
+        Self {
+            decoder,
+            video,
+            capabilities,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -483,8 +362,7 @@ mod tests {
     use super::*;
 
     fn pairs(options: &InputOptions) -> Vec<(String, String)> {
-        options
-            .option_pairs()
+        option_pairs(options)
             .expect("valid options")
             .into_iter()
             .map(|(name, value)| {
@@ -591,7 +469,7 @@ mod tests {
             InputOptions::new().with_header("bad name", "1"),
         ] {
             assert!(matches!(
-                options.option_pairs(),
+                option_pairs(&options),
                 Err(Error::Configuration(_))
             ));
         }

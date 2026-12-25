@@ -13,11 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing::{error, info, warn};
-use video_player::{
-    DecodeMethod, HardwareAcceleration, HardwareBackend, InputOptions, MediaInput, Player,
-    PlayerOptions, VideoFrame, wgpu,
+use video_player::wgpu30::{
+    DecodeMethod, Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions,
+    MediaInput, Player, PlayerOptions, VideoFrame, VideoPassLayout, VideoRect, VideoRenderer, wgpu,
 };
-use video_player::{VideoPassLayout, VideoRect, VideoRenderer};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -283,7 +282,7 @@ fn select_player<'a>(
     mut input: MediaInput,
     adapters: &'a [wgpu::Adapter],
     options: PlayerOptions,
-) -> Result<(Player, &'a wgpu::Adapter), video_player::Error> {
+) -> Result<(Player, &'a wgpu::Adapter), PlayerError> {
     let descriptor = wgpu::DeviceDescriptor::default();
     let mut candidates: Vec<_> = adapters
         .iter()
@@ -306,7 +305,7 @@ fn select_player<'a>(
         },
     });
 
-    let mut last_error = video_player::Error::Hardware("no decoder matches the requested options");
+    let mut last_error = PlayerError::Hardware("no decoder matches the requested options");
     for (adapter, method) in candidates {
         let name = adapter.get_info().name;
         info!(adapter = %name, ?method, "Trying decoder");
@@ -428,7 +427,7 @@ impl State {
         self.player.is_seeking() || (self.player.is_playing() && !self.done)
     }
 
-    fn control(&mut self, key: Key, repeat: bool) -> Result<(), video_player::Error> {
+    fn control(&mut self, key: Key, repeat: bool) -> Result<(), PlayerError> {
         let step = Duration::from_secs(if self.modifiers.shift_key() { 30 } else { 5 });
         match key.as_ref() {
             Key::Named(NamedKey::Space) if !repeat => {
@@ -465,13 +464,13 @@ impl State {
         Ok(())
     }
 
-    fn seek(&mut self, position: Duration) -> Result<(), video_player::Error> {
+    fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
         self.player.seek(position)?;
         self.done = false;
         Ok(())
     }
 
-    fn change_speed(&mut self, faster: bool) -> Result<(), video_player::Error> {
+    fn change_speed(&mut self, faster: bool) -> Result<(), PlayerError> {
         const SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
         let speed = self.player.speed();
         let next = if faster {

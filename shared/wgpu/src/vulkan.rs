@@ -3,7 +3,9 @@ use std::{ffi::CStr, sync::Arc};
 use ash::vk::{self, Handle};
 use wgpu::hal::{self, vulkan::Api};
 
-use crate::{Error, ffi};
+use video_player_core::{Error, VulkanConfig, VulkanFrame};
+
+use crate::compat;
 
 pub struct VulkanDevice {
     device: wgpu::Device,
@@ -27,8 +29,8 @@ pub(crate) struct DecodeConfig {
 }
 
 impl DecodeConfig {
-    pub fn native(&self) -> ffi::VulkanConfig {
-        ffi::VulkanConfig {
+    pub fn native(&self) -> VulkanConfig {
+        VulkanConfig {
             instance: self.instance,
             physical: self.physical,
             device: self.device,
@@ -245,9 +247,9 @@ impl VulkanDevice {
             video_codecs: (video_properties[video].video_codec_operations & codec_flags).as_raw(),
         });
         let hal_device = unsafe {
-            raw.device_from_raw(
+            compat::open_device_from_raw(
+                &raw,
                 native_device,
-                None,
                 &extensions,
                 descriptor.required_features,
                 &descriptor.required_limits,
@@ -470,9 +472,9 @@ pub(crate) fn request_vaapi(
     );
     let native_device = unsafe { instance.create_device(physical, &create, None) }?;
     let hal_device = unsafe {
-        raw.device_from_raw(
+        compat::open_device_from_raw(
+            &raw,
             native_device,
-            None,
             &extensions,
             descriptor.required_features,
             &descriptor.required_limits,
@@ -506,7 +508,7 @@ impl Drop for CommandResources<'_> {
 /// queue-exclusivity contract of Player::open_vulkan.
 pub(crate) fn transition(
     device: &hal::vulkan::Device,
-    frame: &ffi::VulkanFrame,
+    frame: &VulkanFrame,
     restore: bool,
 ) -> Result<(), Error> {
     let queue = device.raw_queue();

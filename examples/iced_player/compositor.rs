@@ -1,11 +1,13 @@
 use iced_widget::{
-    core::{self, Background, Color, Point, Rectangle, Size, Transformation, backend, renderer},
+    core::{
+        self, Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation, renderer,
+    },
     graphics::{self, Shell, Viewport, compositor},
     renderer::wgpu as iced_wgpu,
 };
 use std::{cell::RefCell, error::Error, path::PathBuf};
 use tracing::info;
-use video_player::{InputOptions, MediaInput, Player, PlayerOptions, wgpu};
+use video_player::wgpu27::{InputOptions, MediaInput, Player, PlayerOptions, wgpu};
 
 use crate::support;
 
@@ -41,12 +43,12 @@ pub struct Compositor {
     engine: iced_wgpu::Engine,
     device: wgpu::Device,
     config: wgpu::SurfaceConfiguration,
+    settings: iced_wgpu::settings::Settings,
 }
 
 impl Compositor {
     async fn request(
-        settings: backend::Settings,
-        display: impl compositor::Display,
+        settings: iced_wgpu::settings::Settings,
         window: impl compositor::Window,
         shell: Shell,
     ) -> Result<Self, Box<dyn Error>> {
@@ -54,10 +56,11 @@ impl Compositor {
             .with_borrow(Clone::clone)
             .ok_or("missing playback input")?;
         let backends = support::backends(input.options);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        let descriptor = wgpu::InstanceDescriptor {
             backends,
-            ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display))
-        });
+            ..Default::default()
+        };
+        let instance = wgpu::Instance::new(&descriptor);
         let surface = instance.create_surface(wgpu::SurfaceTarget::Window(Box::new(window)))?;
         let adapters =
             support::surface_adapters(&instance, &surface, backends, input.options).await?;
@@ -99,9 +102,8 @@ impl Compositor {
         {
             config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
         }
-        let settings = iced_wgpu::window::compositor::Settings::from(settings);
         config.present_mode =
-            iced_wgpu::window::compositor::present_mode_from_env().unwrap_or(settings.present_mode);
+            iced_wgpu::settings::present_mode_from_env().unwrap_or(settings.present_mode);
         config.desired_maximum_frame_latency = 1;
 
         let engine = iced_wgpu::Engine::new(
@@ -119,6 +121,7 @@ impl Compositor {
             engine,
             device,
             config,
+            settings,
         })
     }
 }
@@ -127,27 +130,49 @@ impl compositor::Compositor for Compositor {
     type Renderer = Renderer;
     type Surface = wgpu::Surface<'static>;
 
-    async fn new(
-        settings: backend::Settings,
-        display: impl compositor::Display + Clone,
-        window: impl compositor::Window + Clone,
+    async fn with_backend(
+        settings: graphics::Settings,
+        _display: impl compositor::Display,
+        compatible_window: impl compositor::Window,
         shell: Shell,
-    ) -> Result<Self, backend::Error> {
-        Self::request(settings, display, window, shell)
-            .await
-            .map_err(|error| backend::Error::GraphicsAdapterNotFound {
-                backend: "video-player wgpu",
-                reason: backend::Reason::RequestFailed(error.to_string()),
-            })
+        backend: Option<&str>,
+    ) -> Result<Self, graphics::Error> {
+        match backend {
+            None | Some("wgpu") => {
+                let mut settings = iced_wgpu::settings::Settings::from(settings);
+                if let Some(backends) = wgpu::Backends::from_env() {
+                    settings.backends = backends;
+                }
+                if let Some(present_mode) = iced_wgpu::settings::present_mode_from_env() {
+                    settings.present_mode = present_mode;
+                }
+                Self::request(settings, compatible_window, shell)
+                    .await
+                    .map_err(|error| graphics::Error::GraphicsAdapterNotFound {
+                        backend: "video-player wgpu",
+                        reason: graphics::error::Reason::RequestFailed(error.to_string()),
+                    })
+            }
+            Some(backend) => Err(graphics::Error::GraphicsAdapterNotFound {
+                backend: "wgpu",
+                reason: graphics::error::Reason::DidNotMatch {
+                    preferred_backend: backend.to_owned(),
+                },
+            }),
+        }
     }
 
-    fn create_renderer(&self, settings: renderer::Settings) -> Renderer {
-        Renderer(iced_wgpu::Renderer::new(self.engine.clone(), settings))
+    fn create_renderer(&self) -> Renderer {
+        Renderer(iced_wgpu::Renderer::new(
+            self.engine.clone(),
+            self.settings.default_font,
+            self.settings.default_text_size,
+        ))
     }
 
-    fn create_surface(
+    fn create_surface<W: compositor::Window + Clone>(
         &mut self,
-        window: impl compositor::Window + Clone,
+        window: W,
         width: u32,
         height: u32,
     ) -> Self::Surface {
@@ -228,40 +253,29 @@ impl core::Renderer for Renderer {
     fn end_transformation(&mut self) {
         self.0.end_transformation();
     }
-    fn fill_quad(&mut self, quad: renderer::Quad, background: impl Into<Background>) {
+    fn fill_quad(&mut self, quad: core::renderer::Quad, background: impl Into<Background>) {
         self.0.fill_quad(quad, background);
     }
     fn allocate_image(
-        &self,
+        &mut self,
         handle: &core::image::Handle,
         callback: impl FnOnce(Result<core::image::Allocation, core::image::Error>) + Send + 'static,
     ) {
         self.0.allocate_image(handle, callback);
     }
-    fn hint(&mut self, scale: renderer::Scale) {
-        self.0.hint(scale);
-    }
-    fn scale(&self) -> Option<renderer::Scale> {
-        self.0.scale()
-    }
-    fn tick(&mut self) {
-        self.0.tick();
-    }
     fn reset(&mut self, bounds: Rectangle) {
         self.0.reset(bounds);
-    }
-    fn settings(&self) -> renderer::Settings {
-        self.0.settings()
     }
 }
 
 type WgpuRenderer = iced_wgpu::Renderer;
 
 impl core::text::Renderer for Renderer {
+    type Font = <WgpuRenderer as core::text::Renderer>::Font;
     type Paragraph = <WgpuRenderer as core::text::Renderer>::Paragraph;
     type Editor = <WgpuRenderer as core::text::Renderer>::Editor;
 
-    const ICON_FONT: core::Font = WgpuRenderer::ICON_FONT;
+    const ICON_FONT: Self::Font = WgpuRenderer::ICON_FONT;
     const CHECKMARK_ICON: char = WgpuRenderer::CHECKMARK_ICON;
     const ARROW_DOWN_ICON: char = WgpuRenderer::ARROW_DOWN_ICON;
     const SCROLL_UP_ICON: char = WgpuRenderer::SCROLL_UP_ICON;
@@ -269,6 +283,14 @@ impl core::text::Renderer for Renderer {
     const SCROLL_LEFT_ICON: char = WgpuRenderer::SCROLL_LEFT_ICON;
     const SCROLL_RIGHT_ICON: char = WgpuRenderer::SCROLL_RIGHT_ICON;
     const ICED_LOGO: char = WgpuRenderer::ICED_LOGO;
+
+    fn default_font(&self) -> Self::Font {
+        self.0.default_font()
+    }
+
+    fn default_size(&self) -> Pixels {
+        self.0.default_size()
+    }
 
     fn fill_paragraph(
         &mut self,
@@ -295,6 +317,12 @@ impl core::text::Renderer for Renderer {
     }
 }
 
+impl graphics::text::Renderer for Renderer {
+    fn fill_raw(&mut self, raw: graphics::text::Raw) {
+        self.0.fill_raw(raw);
+    }
+}
+
 impl iced_wgpu::primitive::Renderer for Renderer {
     fn draw_primitive(&mut self, bounds: Rectangle, primitive: impl iced_wgpu::Primitive) {
         self.0.draw_primitive(bounds, primitive);
@@ -302,8 +330,12 @@ impl iced_wgpu::primitive::Renderer for Renderer {
 }
 
 impl renderer::Headless for Renderer {
-    async fn new(settings: renderer::Settings, backend: Option<&str>) -> Option<Self> {
-        <WgpuRenderer as renderer::Headless>::new(settings, backend)
+    async fn new(
+        default_font: Font,
+        default_text_size: Pixels,
+        backend: Option<&str>,
+    ) -> Option<Self> {
+        <WgpuRenderer as renderer::Headless>::new(default_font, default_text_size, backend)
             .await
             .map(Self)
     }

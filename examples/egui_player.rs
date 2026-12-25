@@ -7,6 +7,10 @@
 
 mod support;
 
+use backend::{
+    Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions, MediaInput, Player,
+    PlayerOptions, wgpu,
+};
 use clap::{
     Parser,
     builder::{PossibleValuesParser, TypedValueParser},
@@ -23,9 +27,7 @@ use std::{
 };
 use tracing::{info, warn};
 use video_player::egui::VideoWidget;
-use video_player::{
-    HardwareAcceleration, HardwareBackend, InputOptions, MediaInput, Player, PlayerOptions, wgpu,
-};
+use video_player::wgpu30 as backend;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -430,7 +432,7 @@ impl State {
         Ok(())
     }
 
-    fn control(&mut self, key: Key, repeat: bool) -> Result<(), video_player::Error> {
+    fn control(&mut self, key: Key, repeat: bool) -> Result<(), PlayerError> {
         let step = Duration::from_secs(if self.modifiers.shift_key() { 30 } else { 5 });
         match key.as_ref() {
             Key::Named(NamedKey::Space) if !repeat => self.toggle_play()?,
@@ -458,7 +460,7 @@ impl State {
         Ok(())
     }
 
-    fn toggle_play(&mut self) -> Result<(), video_player::Error> {
+    fn toggle_play(&mut self) -> Result<(), PlayerError> {
         if self.done {
             self.seek(Duration::ZERO)?;
             self.player.play();
@@ -471,14 +473,14 @@ impl State {
         Ok(())
     }
 
-    fn seek(&mut self, position: Duration) -> Result<(), video_player::Error> {
+    fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
         self.player.seek(position)?;
         self.done = false;
         self.refresh_title();
         Ok(())
     }
 
-    fn change_speed(&mut self, faster: bool) -> Result<(), video_player::Error> {
+    fn change_speed(&mut self, faster: bool) -> Result<(), PlayerError> {
         let speed = self.player.speed();
         let next = if faster {
             SPEEDS.into_iter().find(|&rate| rate > speed)

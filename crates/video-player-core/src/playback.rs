@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::{DecodePath, VideoFrame, ffi::InputCounters};
+use crate::{DecodePath, InputCounters};
 
 /// State of the playback clock and decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,18 +23,6 @@ pub struct VideoFrameInfo {
     pub width: u32,
     pub height: u32,
     pub path: DecodePath,
-}
-
-impl VideoFrame {
-    pub fn info(&self) -> VideoFrameInfo {
-        VideoFrameInfo {
-            position: self.position,
-            duration: self.duration,
-            width: self.texture.width(),
-            height: self.texture.height(),
-            path: self.path,
-        }
-    }
 }
 
 /// Bytes received by the demuxer and recent playback input rates.
@@ -77,7 +65,7 @@ pub struct PlaybackInfo {
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(crate) struct InputMeter {
+pub struct InputMeter {
     start: Instant,
     baseline: InputCounters,
     video_rate: u64,
@@ -85,7 +73,7 @@ pub(crate) struct InputMeter {
 }
 
 impl InputMeter {
-    pub(crate) fn new(now: Instant, counters: InputCounters) -> Self {
+    pub fn new(now: Instant, counters: InputCounters) -> Self {
         Self {
             start: now,
             baseline: counters,
@@ -94,7 +82,7 @@ impl InputMeter {
         }
     }
 
-    pub(crate) fn sample(&mut self, now: Instant, counters: InputCounters) {
+    pub fn sample(&mut self, now: Instant, counters: InputCounters) {
         if now.duration_since(self.start) < SAMPLE_INTERVAL {
             return;
         }
@@ -105,7 +93,7 @@ impl InputMeter {
         self.baseline = counters;
     }
 
-    pub(crate) fn stats(&self, now: Instant, counters: InputCounters) -> InputStats {
+    pub fn stats(&self, now: Instant, counters: InputCounters) -> InputStats {
         let io_bytes_read = u64::try_from(counters.io_bytes_read).ok();
         let elapsed = now.duration_since(self.start);
         let video_bytes_per_second = if elapsed >= SAMPLE_INTERVAL {

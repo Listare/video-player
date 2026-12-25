@@ -6,7 +6,7 @@ pub(crate) const VAAPI_AV1_UNAVAILABLE: c_int = -i32::from_le_bytes(*b"VPA1");
 pub(crate) const FIRST_FRAME_LIMIT: c_int = -i32::from_le_bytes(*b"VPFL");
 
 #[repr(C)]
-pub(crate) struct VulkanConfig {
+pub struct VulkanConfig {
     pub instance: usize,
     pub physical: usize,
     pub device: usize,
@@ -24,7 +24,7 @@ pub(crate) struct VulkanConfig {
 
 #[derive(Default)]
 #[repr(C)]
-pub(crate) struct VulkanFrame {
+pub struct VulkanFrame {
     pub image: u64,
     pub semaphore: u64,
     pub value: u64,
@@ -37,7 +37,7 @@ pub(crate) struct VulkanFrame {
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
-pub(crate) struct FrameInfo {
+pub struct FrameInfo {
     pub width: i32,
     pub height: i32,
     pub crop_left: i32,
@@ -53,7 +53,7 @@ pub(crate) struct FrameInfo {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 #[repr(C)]
-pub(crate) struct DmaBufFrame {
+pub struct DmaBufFrame {
     pub width: u32,
     pub height: u32,
     pub ten_bit: u32,
@@ -68,14 +68,14 @@ pub(crate) struct DmaBufFrame {
 #[cfg(windows)]
 #[derive(Default)]
 #[repr(C)]
-pub(crate) struct D3d12Frame {
+pub struct D3d12Frame {
     pub texture: usize,
     pub layer: u32,
 }
 
 #[derive(Default)]
 #[repr(C)]
-pub(crate) struct MediaInfo {
+pub struct MediaInfo {
     pub codec: *const c_char,
     pub profile: *const c_char,
     pub width: c_int,
@@ -85,7 +85,7 @@ pub(crate) struct MediaInfo {
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
-pub(crate) struct InputCounters {
+pub struct InputCounters {
     pub video_packet_bytes: u64,
     pub audio_packet_bytes: u64,
     pub io_bytes_read: i64,

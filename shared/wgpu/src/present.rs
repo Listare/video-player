@@ -3,7 +3,9 @@
 use std::{collections::VecDeque, num::NonZeroU32, sync::Mutex};
 use wgpu::util::DeviceExt;
 
-use crate::{Error, VideoFrame};
+use video_player_core::Error;
+
+use crate::VideoFrame;
 
 /// Rectangle in attachment pixels, measured from the top-left corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,10 +139,28 @@ impl VideoRenderer {
                 .depth_stencil_format
                 .map(|format| wgpu::DepthStencilState {
                     format,
-                    depth_write_enabled: format.has_depth_aspect().then_some(false),
-                    depth_compare: format
-                        .has_depth_aspect()
-                        .then_some(wgpu::CompareFunction::Always),
+                    depth_write_enabled: {
+                        #[cfg(wgpu_27)]
+                        {
+                            false
+                        }
+                        #[cfg(wgpu_30)]
+                        {
+                            format.has_depth_aspect().then_some(false)
+                        }
+                    },
+                    depth_compare: {
+                        #[cfg(wgpu_27)]
+                        {
+                            wgpu::CompareFunction::Always
+                        }
+                        #[cfg(wgpu_30)]
+                        {
+                            format
+                                .has_depth_aspect()
+                                .then_some(wgpu::CompareFunction::Always)
+                        }
+                    },
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -154,6 +174,9 @@ impl VideoRenderer {
                 compilation_options: Default::default(),
                 targets: &targets,
             }),
+            #[cfg(wgpu_27)]
+            multiview: pass.multiview_mask,
+            #[cfg(wgpu_30)]
             multiview_mask: pass.multiview_mask,
             cache: None,
         });

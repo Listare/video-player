@@ -1,0 +1,13 @@
+[package]
+name = "video-player-egui"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "video_player_egui"
+path = "src/lib.rs"
+
+[dependencies]
+video-player-wgpu-30 = { path = "../video-player-wgpu-30" }
+egui = { version = "0.38.1", default-features = false }
+egui-wgpu = { version = "0.38.1", default-features = false }

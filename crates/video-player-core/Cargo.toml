@@ -1,0 +1,23 @@
+[package]
+name = "video-player-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "video_player_core"
+path = "src/lib.rs"
+
+[features]
+default = []
+tracing = ["dep:tracing"]
+
+[dependencies]
+ash = "0.38"
+libc = "0.2"
+rodio = { version = "0.19", default-features = false }
+thiserror = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

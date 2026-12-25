@@ -1,8 +1,6 @@
-//! Native GPU texture widget for egui 0.37 and egui-wgpu.
-
 use std::collections::VecDeque;
 
-use crate::{Error, Player, VideoFrame};
+use video_player_wgpu_30::{Error, Player, VideoFrame, VideoRect, wgpu};
 
 /// Owns the displayed frame and caches registrations for recycled video textures.
 ///
@@ -63,7 +61,7 @@ impl VideoWidget {
             && bounds.is_positive()
         {
             let rectangle =
-                crate::VideoRect::new(bounds.min.x, bounds.min.y, bounds.width(), bounds.height())
+                VideoRect::new(bounds.min.x, bounds.min.y, bounds.width(), bounds.height())
                     .fit(frame.texture.width(), frame.texture.height());
             ui.painter().image(
                 *id,

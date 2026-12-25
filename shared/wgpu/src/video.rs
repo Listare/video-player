@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ash::vk::{self, Handle};
 use wgpu::hal::vulkan::Api;
 
-use crate::{DecodePath, Decoder, Error, ffi, ffmpeg, vulkan};
+use video_player_core::{DecodePath, Decoder, Error, FrameInfo, VulkanFrame};
+
+use crate::{compat, vulkan};
 
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const PARAMS_SIZE: u64 = 48;
@@ -106,19 +108,18 @@ impl Renderer {
 
     pub fn render(
         &mut self,
-        decoder: &Decoder,
-        info: ffi::FrameInfo,
+        decoder: &mut Decoder,
+        info: FrameInfo,
         decode_config: Option<&Arc<vulkan::DecodeConfig>>,
         require_zero_copy: bool,
     ) -> Result<(wgpu::Texture, DecodePath), Error> {
         let visible = visible_extent(info)?;
-        let mut frame = ffi::VulkanFrame::default();
-        let hardware = ffmpeg(unsafe { ffi::vp_vulkan_frame(decoder.pointer(), &mut frame) })? != 0;
+        let hardware_frame = decoder.vulkan_frame()?;
         let limit = self.device.limits().max_texture_dimension_2d;
         if visible.width > limit || visible.height > limit {
             return Err(Error::InvalidFrame);
         }
-        if hardware {
+        if let Some(frame) = hardware_frame {
             let target = self.target(visible, true);
             let config = decode_config.ok_or(Error::Hardware("missing Vulkan decode context"))?;
             self.render_vulkan(decoder, info, &frame, &target, config)?;
@@ -178,15 +179,12 @@ impl Renderer {
             .and_then(|size| size.checked_add(64))
             .ok_or(Error::InvalidFrame)?;
         self.rgba.resize(size, 0);
-        let path = match ffmpeg(unsafe {
-            ffi::vp_rgba(
-                decoder.pointer(),
-                self.rgba.as_mut_ptr(),
-                padded_stride as i32,
-                visible.width as i32,
-                visible.height as i32,
-            )
-        })? {
+        let path = match decoder.rgba(
+            &mut self.rgba,
+            padded_stride as i32,
+            visible.width as i32,
+            visible.height as i32,
+        )? {
             1 => DecodePath::VaapiReadback,
             2 => DecodePath::D3d12Readback,
             _ => DecodePath::SoftwareUpload,
@@ -246,9 +244,9 @@ impl Renderer {
 
     fn render_vulkan(
         &mut self,
-        decoder: &Decoder,
-        info: ffi::FrameInfo,
-        frame: &ffi::VulkanFrame,
+        decoder: &mut Decoder,
+        info: FrameInfo,
+        frame: &VulkanFrame,
         target: &wgpu::Texture,
         config: &Arc<vulkan::DecodeConfig>,
     ) -> Result<(), Error> {
@@ -279,31 +277,42 @@ impl Renderer {
         let hal = unsafe { self.device.as_hal::<Api>() }
             .ok_or(Error::Hardware("wgpu Vulkan device is unavailable"))?;
         let config = Arc::clone(config);
-        let retained = unsafe { ffi::vp_retain_frame(decoder.pointer()) } as usize;
-        if retained == 0 {
-            return Err(Error::Hardware("could not retain the decoded Vulkan frame"));
-        }
+        let retained = decoder.retain_frame()?;
         if let Err(error) = vulkan::transition(&hal, frame, false) {
-            unsafe { ffi::vp_free_frame(retained as *mut _) };
+            unsafe { Decoder::free_frame(retained) };
             return Err(error);
         }
+        let retain = move || {
+            unsafe { Decoder::free_frame(retained) };
+            drop(config);
+        };
         // FFmpeg still owns the VkImage. wgpu uses exactly the same image and
         // owns a reference to its AVFrame until all GPU uses are retired.
+        #[cfg(wgpu_27)]
         let texture = unsafe {
             hal.texture_from_raw(
                 vk::Image::from_raw(frame.image),
                 &hal_desc,
-                Some(Box::new(move || {
-                    ffi::vp_free_frame(retained as *mut _);
-                    drop(config);
-                })),
+                Some(Box::new(retain)),
+            )
+        };
+        #[cfg(wgpu_30)]
+        let texture = unsafe {
+            hal.texture_from_raw(
+                vk::Image::from_raw(frame.image),
+                &hal_desc,
+                Some(Box::new(retain)),
                 wgpu::hal::vulkan::TextureMemory::External,
             )
         };
         drop(hal);
         let texture = unsafe {
-            self.device
-                .create_texture_from_hal::<Api>(texture, &desc, wgpu::TextureUses::RESOURCE)
+            compat::create_texture_from_hal::<Api>(
+                &self.device,
+                texture,
+                &desc,
+                wgpu::TextureUses::RESOURCE,
+            )
         };
         let encoder = self.encode_conversion(info, &texture, 0, target);
         self.queue.submit([encoder.finish()]);
@@ -312,13 +321,13 @@ impl Renderer {
         let hal = unsafe { self.device.as_hal::<Api>() }
             .ok_or(Error::Hardware("wgpu Vulkan device is unavailable"))?;
         vulkan::transition(&hal, frame, true)?;
-        unsafe { ffi::vp_vulkan_release(decoder.pointer(), frame.value + 1) };
+        decoder.vulkan_release(frame.value + 1);
         Ok(())
     }
 
     fn encode_conversion(
         &mut self,
-        info: ffi::FrameInfo,
+        info: FrameInfo,
         texture: &wgpu::Texture,
         layer: u32,
         target: &wgpu::Texture,
@@ -408,7 +417,7 @@ impl Renderer {
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) fn plane_format(
     device: &wgpu::Device,
-    info: ffi::FrameInfo,
+    info: FrameInfo,
     width: u32,
     height: u32,
     ten_bit: bool,
@@ -463,7 +472,7 @@ pub(crate) fn input_descriptors(
     (hal, api)
 }
 
-fn visible_extent(info: ffi::FrameInfo) -> Result<wgpu::Extent3d, Error> {
+fn visible_extent(info: FrameInfo) -> Result<wgpu::Extent3d, Error> {
     if [
         info.crop_left,
         info.crop_top,
@@ -496,7 +505,7 @@ pub(crate) fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     }
 }
 
-fn conversion_params(info: ffi::FrameInfo, width: u32, height: u32, ten_bit: bool) -> Vec<u8> {
+fn conversion_params(info: FrameInfo, width: u32, height: u32, ten_bit: bool) -> Vec<u8> {
     let (kr, kb) = match info.matrix {
         1 => (0.2126, 0.0722), // BT.709
         9 => (0.2627, 0.0593), // BT.2020 nonconstant luminance
@@ -558,6 +567,9 @@ fn create_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
+        #[cfg(wgpu_27)]
+        multiview: None,
+        #[cfg(wgpu_30)]
         multiview_mask: None,
         cache: None,
     })

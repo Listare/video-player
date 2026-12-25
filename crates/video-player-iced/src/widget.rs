@@ -1,5 +1,3 @@
-//! Draw video textures directly in iced's wgpu render pass.
-
 use std::{
     fmt,
     sync::{Arc, OnceLock},
@@ -11,7 +9,9 @@ use iced_widget::{
     shader::{Pipeline, Primitive, Program, Viewport},
 };
 
-use crate::{Error, Player, VideoFrame, VideoPassLayout, VideoRect, VideoRenderer};
+use video_player_wgpu_27::{
+    Error, Player, VideoFrame, VideoPassLayout, VideoRect, VideoRenderer, wgpu,
+};
 
 /// A video widget tied to one iced wgpu renderer.
 #[derive(Default)]

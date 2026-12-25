@@ -2,6 +2,31 @@
 
 Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`libavutil`、`libswresample` 和 `libswscale`。视频输出为可供应用采样的 wgpu RGBA8 纹理，音频由 rodio 播放。
 
+## 工作区结构
+
+工程按职责拆为多个 crate，根 crate `video-player` 只负责用 feature 重导出子 crate：
+
+| crate | 说明 |
+| --- | --- |
+| `video-player-core` | FFmpeg shim/解码操作、输入探测、音频输出和播放公用类型，不依赖 wgpu 或窗口系统 |
+| `video-player-wgpu-27` | wgpu 27 的播放器、纹理导入和 `VideoRenderer` |
+| `video-player-wgpu-30` | wgpu 30 的播放器、纹理导入和 `VideoRenderer` |
+| `video-player-egui` | egui 0.38.1 / egui-wgpu 0.38.1 的组件封装，使用 wgpu 30 |
+| `video-player-iced` | iced 0.14.0 的组件封装，使用 wgpu 27 |
+
+根 `video-player` 的 feature 与子 crate 一一对应：
+
+| feature | 启用的子 crate / 重导出模块 |
+| --- | --- |
+| `core` | `video-player-core`，重导出为 `video_player::core` |
+| `wgpu-27` | `video-player-wgpu-27`，重导出为 `video_player::wgpu27` |
+| `wgpu-30` | `video-player-wgpu-30`，重导出为 `video_player::wgpu30` |
+| `egui` | `video-player-egui`（同时启用 `wgpu-30`），重导出为 `video_player::egui` |
+| `iced` | `video-player-iced`（同时启用 `wgpu-27`），重导出为 `video_player::iced` |
+| `tracing` | 将 FFmpeg 日志转发到应用安装的 `tracing` subscriber |
+
+wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egui 0.38.1 对应 wgpu 30，iced 0.14.0 对应 wgpu 27。两个 GUI crate 都重导出对应 wgpu crate 的播放器 API，也可以直接使用 `video_player::wgpu30` 或 `video_player::wgpu27`。
+
 ## 硬解与零拷贝
 
 默认使用 `HardwareAcceleration::Preferred` 和 `HardwareBackend::Auto`。播放器先尝试 Vulkan Video，再尝试当前系统的硬解后端。驱动缺少 Vulkan Video 扩展时，Linux 可以用 VA-API 解码并继续通过普通 Vulkan 渲染，Windows 可以用 D3D12 Video 解码并通过 wgpu DX12 或 Vulkan 渲染。
@@ -30,19 +55,19 @@ Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`li
 
 ```sh
 cargo check --all-targets
-cargo run --features tracing --example play -- video.mp4
-cargo run --features tracing --example play -- "https://example.com/video.mp4"
+cargo run --features "wgpu-30 tracing" --example play -- video.mp4
+cargo run --features "wgpu-30 tracing" --example play -- "https://example.com/video.mp4"
 cargo run --features "egui tracing" --example egui_player -- video.mp4
 cargo run --features "iced tracing" --example iced_player -- video.mp4
 # Linux
-cargo run --features tracing --example play -- video.mp4 --hw-backend vaapi --require-zero-copy
+cargo run --features "wgpu-30 tracing" --example play -- video.mp4 --hw-backend vaapi --require-zero-copy
 # Windows
-cargo run --features tracing --example play -- video.mp4 --hw-backend d3d12 --require-zero-copy
+cargo run --features "wgpu-30 tracing" --example play -- video.mp4 --hw-backend d3d12 --require-zero-copy
 ```
 
 播放示例会按候选顺序试解首帧，失败后用同一个输入尝试下一项。`--hw-backend auto` 会检查能向窗口显示的适配器，先跨适配器尝试 Vulkan Video 和平台零拷贝，再尝试可回读的硬解，最后尝试软件解码。`--hw-backend` 限定参与尝试的硬解后端。`--require-zero-copy` 只试零拷贝，`--require-hardware` 也允许硬解后回读，`--software` 只试软件解码。默认允许在硬解候选全部失败后尝试软件解码。
 
-`play` 示例通过 `winit` 打开窗口，使用库的 `VideoRenderer` 按宽高比显示 `VideoFrame`。窗口标题显示播放状态、时间、音量和倍速。播放结束后保留窗口和末帧，按空格可重播。`egui_player` 和 `iced_player` 使用相同的命令行参数和播放范围，界面分别由 egui 0.37 和 iced 的控件构建，视频由对应 feature 提供的 `VideoWidget` 绘制。三个示例共用下面的键盘快捷键。库本身无需窗口系统。
+`play` 示例通过 `winit` 打开窗口，使用库的 `VideoRenderer` 按宽高比显示 `VideoFrame`。窗口标题显示播放状态、时间、音量和倍速。播放结束后保留窗口和末帧，按空格可重播。`egui_player` 和 `iced_player` 使用相同的命令行参数和播放范围，界面分别由 egui 0.38.1 和 iced 0.14.0 的控件构建，视频由对应 GUI crate 提供的 `VideoWidget` 绘制。三个示例共用下面的键盘快捷键。库本身无需窗口系统。
 
 | 按键 | 操作 |
 | --- | --- |
@@ -60,7 +85,7 @@ cargo run --features tracing --example play -- video.mp4 --hw-backend d3d12 --re
 ### 输入选项与 HTTP 请求头
 
 ```sh
-cargo run --features tracing --example play -- \
+cargo run --features "wgpu-30 tracing" --example play -- \
   --referer 'https://example.com/watch' \
   --user-agent 'MyPlayer/1.0' \
   --header 'Authorization: Bearer TOKEN' \
@@ -76,7 +101,7 @@ cargo run --features tracing --example play -- \
 
 ```rust,ignore
 use std::time::Duration;
-use video_player::{InputOptions, MediaInput};
+use video_player::wgpu30::{InputOptions, MediaInput};
 
 let options = InputOptions::new()
     .with_option("probesize", (4 << 20).to_string())
@@ -108,7 +133,7 @@ let mut input = MediaInput::open_with_options("https://example.com/video.m3u8", 
 
 ```rust,ignore
 use std::io::ErrorKind;
-use video_player::{FfmpegErrorKind, HttpErrorKind};
+use video_player::core::{FfmpegErrorKind, HttpErrorKind};
 
 match error.ffmpeg_kind() {
     Some(FfmpegErrorKind::Http(HttpErrorKind::NotFound)) => show_missing_video(),
@@ -127,7 +152,7 @@ match error.ffmpeg_kind() {
 播放示例在启用该功能时会安装 subscriber，并将日志输出到 stderr。
 
 ```sh
-cargo run --features tracing --example play -- video.mp4
+cargo run --features "wgpu-30 tracing" --example play -- video.mp4
 ```
 
 ## 在已有 render pass 中画视频
@@ -149,7 +174,7 @@ draw.draw(&mut pass, |pass| {
 `MediaInput::open` 打开本地文件或网络流，并保留已打开的 demuxer 及探测时缓存的输入包。`video()` 返回编码、profile 和分辨率，`decode_methods(&adapter)` 返回按优先级排列的候选。选定方式后，把同一个输入移交给 `Player::open_input`。已经有 wgpu 设备的应用可使用 `Player::open_input_on_device`。
 
 ```rust,no_run
-use video_player::{Error, MediaInput, Player, PlayerOptions, wgpu};
+use video_player::wgpu30::{Error, MediaInput, Player, PlayerOptions, wgpu};
 
 async fn select_decoder(adapter: &wgpu::Adapter) -> Result<Player, Error> {
     let input = MediaInput::open("video.mp4")?;
@@ -181,9 +206,9 @@ async fn select_decoder(adapter: &wgpu::Adapter) -> Result<Player, Error> {
 失败时，`PrepareError` 同时返回错误和原来的 `MediaInput`。下次尝试会从缓存的压缩包开头重放，接着读原 demuxer。应用无需重新打开 URL，也无需 seek。
 
 ```rust,no_run
-use video_player::{MediaInput, Player, PlayerOptions, wgpu};
+use video_player::wgpu30::{MediaInput, Player, PlayerOptions, wgpu};
 
-async fn prepare(adapter: &wgpu::Adapter) -> Result<Player, video_player::Error> {
+async fn prepare(adapter: &wgpu::Adapter) -> Result<Player, video_player::wgpu30::Error> {
     let mut input = MediaInput::open("video.mp4")?;
     let descriptor = wgpu::DeviceDescriptor::default();
 
@@ -212,9 +237,9 @@ async fn prepare(adapter: &wgpu::Adapter) -> Result<Player, video_player::Error>
 ## 接入
 
 ```rust,no_run
-use video_player::{HardwareAcceleration, Player, PlayerOptions, wgpu};
+use video_player::wgpu30::{HardwareAcceleration, Player, PlayerOptions, wgpu};
 
-async fn open_file(adapter: &wgpu::Adapter) -> Result<Player, video_player::Error> {
+async fn open_file(adapter: &wgpu::Adapter) -> Result<Player, video_player::wgpu30::Error> {
     let options = PlayerOptions {
         hardware: HardwareAcceleration::Preferred,
         audio: true,
@@ -257,11 +282,11 @@ egui 和 iced 控件负责展示视频帧。应用可读取这些快照、比较
 
 ## egui 和 iced 控件
 
-两个 feature 独立，默认均关闭。解码、播放控制和音频仍由 `Player` 管理。
+组件封装位于独立 crate，不再通过 feature 编译进核心库；根 crate 的 `egui`、`iced` feature 只负责重导出对应 crate。两个 feature 独立，默认均关闭。解码、播放控制和音频仍由 `Player` 管理。
 
-### egui 0.37
+### egui 0.38.1（wgpu 30）
 
-启用 `video-player/egui`，UI 使用 `egui-wgpu` 0.37。用 UI 渲染器现有的 device 和 queue 创建 `Player::open_on_device`，播放后在每次构建 UI 前调用 `VideoWidget::update`。控件直接注册解码输出的 wgpu 纹理，并复用纹理池中已有的注册。
+启用 `video-player/egui`，对应 `video-player-egui` crate，UI 使用 `egui-wgpu` 0.38.1，wgpu 版本为 30。用 UI 渲染器现有的 device 和 queue 创建 `Player::open_on_device`，播放后在每次构建 UI 前调用 `VideoWidget::update`。控件直接注册解码输出的 wgpu 纹理，并复用纹理池中已有的注册。
 
 ```rust,ignore
 let active = video.update(&mut player, egui_wgpu_renderer)?;
@@ -273,21 +298,19 @@ if active {
 
 创建控件用 `video_player::egui::VideoWidget::default()`。在长期存活的 egui 渲染器中移除控件时，调用 `video.clear(egui_wgpu_renderer)` 释放注册。请在当次绘制命令提交前保留控件和当前帧，下一次 UI 更新再替换帧。
 
-### iced（wgpu 30）
+### iced 0.14.0（wgpu 27）
 
-启用 `video-player/iced`。应用使用同一 iced 提交并启用 `wgpu` 功能，让控件和播放器共享 wgpu 30 的设备和队列。
+启用 `video-player/iced`，对应 `video-player-iced` crate，使用最新稳定版 iced 0.14.0 及其对应的 wgpu 27。应用使用同一 iced 依赖并启用 `wgpu` 功能，让控件和播放器共享 wgpu 27 的设备和队列。
 
 ```toml
-iced = { git = "https://github.com/iced-rs/iced.git", rev = "57a8c892594d5cdcacf9b4ad38ba008d91b1c2d8", features = ["wgpu"] }
+iced = { version = "0.14.0", features = ["wgpu"] }
 ```
 
 创建 `video_player::iced::VideoWidget::default()`，先把控件放进窗口。首次渲染后，`video.gpu()` 提供 `Player::open_on_device` 所需的设备和队列。在定时消息中检查设备是否就绪，打开并启动播放器，再调用 `video.update(&mut player)`。返回 `true` 时继续调度，恢复播放时重新启动定时消息。
 
 ```rust,ignore
-use iced::Widget as _;
-
 // 在应用的 view 函数中返回 iced::Element<'_, Message>
-video.view(iced::Length::Fill, iced::Length::Fill).boxed()
+video.view(iced::Length::Fill, iced::Length::Fill).into()
 ```
 
 控件通过 iced 的 `Primitive` 直接采样播放器纹理，在 iced 的渲染 pass 内居中绘制并保留宽高比。控件同时持有当前帧，避免纹理在绘制期间被播放器回收。

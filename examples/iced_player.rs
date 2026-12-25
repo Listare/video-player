@@ -11,12 +11,16 @@
 mod compositor;
 mod support;
 
+use backend::{
+    Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions, Player,
+    PlayerOptions,
+};
 use clap::{
     Parser,
     builder::{PossibleValuesParser, TypedValueParser},
 };
 use iced::{
-    Center, Element, Fill, Subscription, Task, Widget,
+    Center, Element, Fill, Subscription, Task,
     keyboard::{self, Key, key::Named},
     widget::{button, column, container, row, slider, text},
     window,
@@ -27,7 +31,7 @@ use std::{
 };
 use tracing::{info, warn};
 use video_player::iced::VideoWidget;
-use video_player::{HardwareAcceleration, HardwareBackend, InputOptions, Player, PlayerOptions};
+use video_player::wgpu27 as backend;
 
 const SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
@@ -294,7 +298,7 @@ impl App {
         }
     }
 
-    fn control(&mut self, key: Key, repeat: bool, shift: bool) -> Result<(), video_player::Error> {
+    fn control(&mut self, key: Key, repeat: bool, shift: bool) -> Result<(), PlayerError> {
         let step = Duration::from_secs(if shift { 30 } else { 5 });
         match key.as_ref() {
             Key::Named(Named::Space) if !repeat => self.toggle_play()?,
@@ -323,27 +327,23 @@ impl App {
         Ok(())
     }
 
-    fn player(&self) -> Result<&Player, video_player::Error> {
+    fn player(&self) -> Result<&Player, PlayerError> {
         self.player
             .as_ref()
-            .ok_or(video_player::Error::Configuration(
-                "the player is not open yet",
-            ))
+            .ok_or(PlayerError::Configuration("the player is not open yet"))
     }
 
     fn player_mut(
         &mut self,
-        f: impl FnOnce(&mut Player) -> Result<(), video_player::Error>,
-    ) -> Result<(), video_player::Error> {
+        f: impl FnOnce(&mut Player) -> Result<(), PlayerError>,
+    ) -> Result<(), PlayerError> {
         f(self
             .player
             .as_mut()
-            .ok_or(video_player::Error::Configuration(
-                "the player is not open yet",
-            ))?)
+            .ok_or(PlayerError::Configuration("the player is not open yet"))?)
     }
 
-    fn toggle_play(&mut self) -> Result<(), video_player::Error> {
+    fn toggle_play(&mut self) -> Result<(), PlayerError> {
         if self.done {
             self.seek(Duration::ZERO)?;
             self.player_mut(|player| {
@@ -363,13 +363,13 @@ impl App {
         Ok(())
     }
 
-    fn seek(&mut self, position: Duration) -> Result<(), video_player::Error> {
+    fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
         self.player_mut(|player| player.seek(position))?;
         self.done = false;
         Ok(())
     }
 
-    fn change_speed(&mut self, faster: bool) -> Result<(), video_player::Error> {
+    fn change_speed(&mut self, faster: bool) -> Result<(), PlayerError> {
         let speed = self.player()?.speed();
         let next = if faster {
             SPEEDS.into_iter().find(|&rate| rate > speed)
@@ -441,7 +441,7 @@ impl App {
             )
             .center(Fill)
             .padding(30)
-            .boxed();
+            .into();
         }
 
         let player = self.player.as_ref();
@@ -491,9 +491,9 @@ impl App {
                     if self.audio_enabled {
                         slider(0.0..=1.0, volume, Message::SetVolume)
                             .width(120)
-                            .boxed()
+                            .into()
                     } else {
-                        text("Muted").boxed()
+                        text("Muted").into()
                     };
                 audio
             },
@@ -505,8 +505,8 @@ impl App {
         .padding(10);
 
         let video: Element<'_, Message, iced::Theme, compositor::Renderer> =
-            self.video.view(Fill, Fill).boxed();
-        column![video, container(controls).width(Fill)].boxed()
+            self.video.view(Fill, Fill).into();
+        column![video, container(controls).width(Fill)].into()
     }
 }
 

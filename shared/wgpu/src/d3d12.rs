@@ -4,7 +4,9 @@ use windows::{
     core::Interface,
 };
 
-use crate::{Decoder, ffi, video};
+use video_player_core::{Decoder, FrameInfo};
+
+use crate::{compat, video};
 
 pub(crate) fn native_device(device: &wgpu::Device) -> usize {
     unsafe { device.as_hal::<Api>() }.map_or(0, |hal| hal.raw_device().as_raw() as usize)
@@ -18,21 +20,11 @@ pub(crate) struct Frame {
 impl Frame {
     pub(crate) fn import(
         device: &wgpu::Device,
-        decoder: &Decoder,
-        info: ffi::FrameInfo,
+        decoder: &mut Decoder,
+        info: FrameInfo,
     ) -> Option<Self> {
         let hal = unsafe { device.as_hal::<Api>() }?;
-        let mut frame = ffi::D3d12Frame::default();
-        let same_device = unsafe {
-            ffi::vp_d3d12_frame(
-                decoder.pointer(),
-                hal.raw_device().as_raw() as usize,
-                &mut frame,
-            )
-        };
-        if same_device == 0 {
-            return None;
-        }
+        let frame = decoder.d3d12_frame(hal.raw_device().as_raw() as usize)?;
 
         // FFmpeg owns a COM reference for as long as this AVFrame is retained.
         let raw = frame.texture as *mut std::ffi::c_void;
@@ -73,7 +65,12 @@ impl Frame {
         // FFmpeg returns its decoded resource to COMMON. The DX12 HAL
         // represents COMMON as PRESENT in the texture state tracker.
         let texture = unsafe {
-            device.create_texture_from_hal::<Api>(texture, &desc, wgpu::TextureUses::PRESENT)
+            compat::create_texture_from_hal::<Api>(
+                device,
+                texture,
+                &desc,
+                wgpu::TextureUses::PRESENT,
+            )
         };
         Some(Self {
             texture,

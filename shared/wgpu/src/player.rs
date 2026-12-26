@@ -547,7 +547,7 @@ impl Player {
         let vaapi_device = None;
         #[cfg(windows)]
         let d3d12_device = if platform == 2 {
-            d3d12::native_device(device)
+            crate::d3d12::native_device(device)
         } else {
             0
         };

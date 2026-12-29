@@ -23,14 +23,15 @@ pub use player::{MediaInput, Player, PrepareError, PreparedPlayer, VideoFrame};
 pub use present::{VideoDraw, VideoPassLayout, VideoRect, VideoRenderer};
 pub use selection::{
     DecoderCandidate, DefaultSelectionHooks, OpenedPlayer, PlayerRequest, SelectionHooks,
-    SourceProvider, SourceReason, SourceState, backends as playback_backends, select_player,
-    select_player_with_hooks, surface_adapters,
+    SourceProvider, SourceReason, SourceState, backends as playback_backends,
+    preferred_display_adapter, request_render_device, select_player, select_player_with_hooks,
+    surface_adapters,
 };
 pub use video_player_core::ash;
 pub use video_player_core::{
-    DecodeCapabilities, DecodeMethod, DecodePath, Error, FfmpegErrorKind, HardwareAcceleration,
-    HardwareBackend, HookError, HookErrorKind, HttpErrorKind, InputOptions, InputStats,
-    PlaybackInfo, PlaybackStatus, PlayerOptions, VideoFrameInfo, VideoStreamInfo,
+    AutoDecodeOptions, DecodeCapabilities, DecodeMethod, DecodePath, Error, FfmpegErrorKind,
+    HardwareAcceleration, HardwareBackend, HookError, HookErrorKind, HttpErrorKind, InputOptions,
+    InputStats, PlaybackInfo, PlaybackStatus, PlayerOptions, VideoFrameInfo, VideoStreamInfo,
 };
 pub use vulkan::VulkanDevice;
 pub use wgpu;

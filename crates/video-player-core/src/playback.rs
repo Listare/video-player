@@ -59,6 +59,10 @@ pub struct PlaybackInfo {
     pub queued_video_frames: usize,
     pub decoded_video_frames: u64,
     pub delivered_video_frames: u64,
+    /// Frames skipped because pixel conversion missed their display interval.
+    pub skipped_video_frames: u64,
+    /// Runtime automatic decoder switches since playback started.
+    pub auto_decode_switches: u32,
     pub last_decoded_frame: Option<VideoFrameInfo>,
     pub input: InputStats,
 }

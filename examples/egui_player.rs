@@ -31,8 +31,9 @@ use std::{
 };
 use tracing::{info, warn};
 use video_player::egui::{
-    Controls, DecoderCandidate, InitialState, PlaybackEvent, PlaybackStatusKind, PlayerAction,
-    PlayerRequest, PlayerTheme, SelectionHooks, Strings, VideoPlayer, format_time,
+    AutoDecodeOptions, Controls, DecoderCandidate, InitialState, PlaybackEvent, PlaybackStatusKind,
+    Player, PlayerAction, PlayerRequest, PlayerTheme, SelectionHooks, Strings, VideoPlayer,
+    format_time,
 };
 use video_player::wgpu30 as backend;
 use winit::{
@@ -128,6 +129,12 @@ struct Cli {
     /// Try software decoding only.
     #[arg(long, group = "acceleration")]
     software: bool,
+    /// Automatically choose the decode device/GPU and switch when performance drops.
+    #[arg(long)]
+    auto_decode: bool,
+    /// Minimum delivered FPS for automatic decode mode.
+    #[arg(long, requires = "auto_decode")]
+    auto_min_fps: Option<f32>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -156,6 +163,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
             hardware_backend: args.hw_backend,
             audio: !args.mute,
+            auto_decode: args.auto_decode.then(|| {
+                let mut auto = AutoDecodeOptions::default();
+                if let Some(min_fps) = args.auto_min_fps {
+                    auto.min_fps = min_fps;
+                }
+                auto
+            }),
             ..Default::default()
         },
         state: None,
@@ -401,18 +415,38 @@ fn start(
     let adapters = block_on(backend::surface_adapters(&instance, &surface, options))?;
     let input = MediaInput::open_with_options(source, media)?;
     info!(video = ?input.video(), "Probed video stream");
-    let mut selection_hooks = LogSelection;
-    let opened = block_on(backend::select_player_with_hooks(
-        input,
-        &adapters,
-        &wgpu::DeviceDescriptor::default(),
-        options,
-        &mut selection_hooks,
-    ))?;
-    let adapter = opened.adapter().clone();
-    let player = opened.into_player();
-    let device = player.device().clone();
-    let queue = player.queue().clone();
+    let (adapter, player, device, queue) = if options.auto_decode.is_some() {
+        let adapter = backend::preferred_display_adapter(&adapters)
+            .cloned()
+            .ok_or("the GPU cannot present to this window")?;
+        let descriptor = wgpu::DeviceDescriptor::default();
+        let (device, queue) = block_on(backend::request_render_device(
+            &adapter,
+            &descriptor,
+            options,
+        ))?;
+        let player =
+            Player::open_input_auto(input, &device, &queue, Some(&adapter), &adapters, options)?;
+        info!(
+            backend = player.decode_backend_name(),
+            "Automatic decoder selected"
+        );
+        (adapter, player, device, queue)
+    } else {
+        let mut selection_hooks = LogSelection;
+        let opened = block_on(backend::select_player_with_hooks(
+            input,
+            &adapters,
+            &wgpu::DeviceDescriptor::default(),
+            options,
+            &mut selection_hooks,
+        ))?;
+        let adapter = opened.adapter().clone();
+        let player = opened.into_player();
+        let device = player.device().clone();
+        let queue = player.queue().clone();
+        (adapter, player, device, queue)
+    };
     let size = window.inner_size();
     let config = surface
         .get_default_config(&adapter, size.width.max(1), size.height.max(1))

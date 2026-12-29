@@ -50,6 +50,23 @@ wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egu
 
 `Player::open` 会申请适合所选后端的纹理功能。使用 `open_on_device` 时，VA-API 要求 Vulkan 设备已启用 DMA-BUF 导入、DRM modifier 和外部队列归属扩展，D3D12VA 零拷贝要求 DX12 设备。NV12 需要 `TEXTURE_FORMAT_NV12`，P010 需要 `TEXTURE_FORMAT_P010` 和 `TEXTURE_FORMAT_16BIT_NORM`。VA-API 当前导入单 DMA-BUF 对象的解码表面。
 
+### 可选的自动解码设备选择
+
+设置 `PlayerOptions::auto_decode = Some(AutoDecodeOptions::default())`（或 `.with_auto_decode(...)`）即可启用自动模式；`egui_player` / `iced_player` 可用 `--auto-decode` 开启，`--auto-min-fps` 调整最低帧率阈值。
+
+- **渲染目标始终在 GUI 设备上**：输出 RGBA 纹理始终由 GUI 渲染器的 wgpu 设备/队列创建，视图迁移和上层绘制无需处理第二个纹理域。Linux 下运行器优先选择拥有已连接显示输出的 GPU 作为 GUI 设备（通过 `VK_EXT_physical_device_drm` 与 `/sys/class/drm/*/status` 判断），避免把无显示输出的独显当作渲染主设备；无法判断时回退到普通 surface adapter 顺序。
+- **优先同设备零拷贝**：候选顺序是目标（GUI）GPU 零拷贝硬解 → 同 GPU 硬解回读/上传 → 其他 GPU 硬解回读/上传 → FFmpeg 软件解码/上传。目标 GPU 不支持该码流硬解时自动尝试其他显卡或软解。
+- **动态性能回退**：播放期间按 `sample_window` 统计实际交付帧率和跳帧比例，低于 `max(min_fps, 流帧率 × 播放倍速 × min_fps_ratio)` 时切换到下一个候选；不会在同 GPU 的零拷贝/回读之间来回跳，而是换显卡或切到软解。切换会保留播放位置、倍速、音量和音频输出。
+- **设备创建**：如果由应用自行创建 GUI 设备，可用 `request_render_device(&adapter, &descriptor, options)` 申请带 VAAPI DMA-BUF / 平面视频导入能力的设备以启用同 GPU 零拷贝；已有普通 GUI 设备缺少这些特性时仍会自动回退到同 GPU 硬解回读或软解，不会报错。
+- **观察状态**：`PlaybackInfo` 增加 `skipped_video_frames`、`auto_decode_switches`；`Player::decode_backend_name()` 返回当前后端描述，`Player::is_auto_decode()` 判断是否启用。底层入口为 `Player::open_input_auto(...)` / `Player::open_input_auto_on_device(...)`。
+
+```rust,ignore
+use video_player::wgpu30::{AutoDecodeOptions, PlayerOptions};
+
+let options = PlayerOptions::default().with_auto_decode(AutoDecodeOptions::default());
+```
+
+
 ## 构建
 
 - **Linux** 安装 Rust、C 编译器、pkg-config、Vulkan headers/loader、ALSA 开发包和 FFmpeg 9 动态库及开发头文件。若 FFmpeg 安装在自定义位置，设置 `PKG_CONFIG_PATH`，并确保运行时能找到对应的共享库。VA-API 还需要启用 VA-API 的 FFmpeg、对应的显卡 VA 驱动和可访问的 DRM 渲染设备。
@@ -65,6 +82,9 @@ cargo run --features "iced-runner" --example minimal_iced -- video.mp4
 # 完整示例：命令行参数、硬解策略、全屏、统计浮层等
 cargo run --features "egui tracing" --example egui_player -- video.mp4
 cargo run --features "iced-runner tracing" --example iced_player -- video.mp4
+# 自动选择解码设备/GPU，并在性能不足时回退
+cargo run --features "egui tracing" --example egui_player -- --auto-decode video.mp4
+cargo run --features "iced-runner tracing" --example iced_player -- --auto-decode video.mp4
 # 自定义控制条/自定义 UI/换源
 cargo run --features "egui-runner" --example customized_egui -- video.mp4
 cargo run --features "iced-runner" --example customized_iced -- video.mp4

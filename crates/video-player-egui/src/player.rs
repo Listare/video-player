@@ -768,7 +768,7 @@ impl VideoPlayer {
                 "a source provider requires a wgpu device and queue",
             ))?;
         let input = MediaInput::open_with_options(&request.source, &request.media)?;
-        let mut player = Player::open_input_on_device(input, &device, &queue, request.options)?;
+        let mut player = open_input_on_target(input, &device, &queue, request.options)?;
         let mut controller = PlaybackController::new();
         controller.apply_initial(&mut player, &self.initial)?;
         self.player = Some(player);
@@ -1622,7 +1622,20 @@ impl VideoPlayer {
 
 fn open_source(config: &SourceConfig) -> Result<Player, Error> {
     let input = MediaInput::open_with_options(&config.request.source, &config.request.media)?;
-    Player::open_input_on_device(input, &config.device, &config.queue, config.request.options)
+    open_input_on_target(input, &config.device, &config.queue, config.request.options)
+}
+
+fn open_input_on_target(
+    input: MediaInput,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    options: PlayerOptions,
+) -> Result<Player, Error> {
+    if options.auto_decode.is_some() {
+        Player::open_input_auto_on_device(input, device, queue, options)
+    } else {
+        Player::open_input_on_device(input, device, queue, options)
+    }
 }
 
 fn status_kind(status: PlaybackStatus) -> PlaybackStatusKind {

@@ -92,7 +92,8 @@ use iced_widget::{
 
 use crate::{
     DefaultSelectionHooks, MediaInput, Player, PlayerRequest, SelectionHooks, playback_backends,
-    select_player, select_player_with_hooks, surface_adapters, wgpu,
+    preferred_display_adapter, request_render_device, select_player, select_player_with_hooks,
+    surface_adapters, wgpu,
 };
 
 // iced creates the compositor on the event-loop thread. The player also
@@ -162,42 +163,69 @@ impl Compositor {
         let surface = instance.create_surface(wgpu::SurfaceTarget::Window(Box::new(window)))?;
         let adapters = surface_adapters(&instance, &surface, input.options).await?;
         let descriptor = wgpu::DeviceDescriptor::default();
-        let mut hooks = SELECTION_HOOKS.with_borrow_mut(Option::take);
-        let prepared = match MediaInput::open_with_options(&input.source, &input.media) {
-            Ok(media) => {
-                #[cfg(feature = "tracing")]
-                tracing::info!(video = ?media.video(), "Probed video stream");
-                if let Some(hooks) = hooks.as_mut() {
-                    select_player_with_hooks(
+        let (player, adapter, device, queue) = if input.options.auto_decode.is_some() {
+            let Some(adapter) = preferred_display_adapter(&adapters).cloned() else {
+                return Err("no GPU adapter can present to the iced window".into());
+            };
+            let (device, queue) =
+                request_render_device(&adapter, &descriptor, input.options).await?;
+            let opened = match MediaInput::open_with_options(&input.source, &input.media) {
+                Ok(media) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::info!(video = ?media.video(), "Probed video stream");
+                    Player::open_input_auto(
                         media,
+                        &device,
+                        &queue,
+                        Some(&adapter),
                         &adapters,
-                        &descriptor,
                         input.options,
-                        hooks.as_mut(),
                     )
-                    .await
-                } else {
-                    select_player(media, &adapters, &descriptor, input.options).await
                 }
+                Err(error) => Err(error),
+            };
+            match opened {
+                Ok(player) => (Ok(player), adapter, device, queue),
+                Err(error) => (Err(error.to_string()), adapter, device, queue),
             }
-            Err(error) => Err(error),
-        };
-        let (player, adapter, device, queue) = match prepared {
-            Ok(opened) => {
-                let adapter = opened.adapter().clone();
-                let player = opened.into_player();
-                let device = player.device().clone();
-                let queue = player.queue().clone();
-                (Ok(player), adapter, device, queue)
-            }
-            Err(error) => {
-                // Keep the iced error screen available even if playback could not start.
-                let Some(adapter) = adapters.first() else {
-                    return Err(error.to_string().into());
-                };
-                let adapter = adapter.clone();
-                let (device, queue) = adapter.request_device(&descriptor).await?;
-                (Err(error.to_string()), adapter, device, queue)
+        } else {
+            let mut hooks = SELECTION_HOOKS.with_borrow_mut(Option::take);
+            let prepared = match MediaInput::open_with_options(&input.source, &input.media) {
+                Ok(media) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::info!(video = ?media.video(), "Probed video stream");
+                    if let Some(hooks) = hooks.as_mut() {
+                        select_player_with_hooks(
+                            media,
+                            &adapters,
+                            &descriptor,
+                            input.options,
+                            hooks.as_mut(),
+                        )
+                        .await
+                    } else {
+                        select_player(media, &adapters, &descriptor, input.options).await
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            match prepared {
+                Ok(opened) => {
+                    let adapter = opened.adapter().clone();
+                    let player = opened.into_player();
+                    let device = player.device().clone();
+                    let queue = player.queue().clone();
+                    (Ok(player), adapter, device, queue)
+                }
+                Err(error) => {
+                    // Keep the iced error screen available even if playback could not start.
+                    let Some(adapter) = adapters.first() else {
+                        return Err(error.to_string().into());
+                    };
+                    let adapter = adapter.clone();
+                    let (device, queue) = adapter.request_device(&descriptor).await?;
+                    (Err(error.to_string()), adapter, device, queue)
+                }
             }
         };
 

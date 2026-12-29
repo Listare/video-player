@@ -147,6 +147,36 @@ pub fn backends(options: PlayerOptions) -> wgpu::Backends {
     }
 }
 
+/// Request the wgpu device on which the GUI renderer will draw, adding the
+/// optional planar-video import capabilities needed for zero-copy decoding on
+/// the same GPU when available. Falls back to the plain descriptor otherwise.
+pub async fn request_render_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+    options: PlayerOptions,
+) -> Result<(wgpu::Device, wgpu::Queue), Error> {
+    #[cfg(target_os = "linux")]
+    if options.hardware != HardwareAcceleration::Disabled
+        && let Ok(device) = crate::vulkan::request_vaapi(adapter, descriptor)
+    {
+        return Ok(device);
+    }
+    #[cfg(windows)]
+    if options.hardware != HardwareAcceleration::Disabled
+        && adapter.get_info().backend == wgpu::Backend::Dx12
+    {
+        let mut descriptor = descriptor.clone();
+        descriptor.required_features |= crate::video::planar_features(adapter);
+        if let Ok(device) = adapter.request_device(&descriptor).await {
+            return Ok(device);
+        }
+    }
+    adapter
+        .request_device(descriptor)
+        .await
+        .map_err(|error| Error::Graphics(error.to_string()))
+}
+
 /// Enumerate and order adapters that can present to `surface` for the given
 /// playback policy.
 pub async fn surface_adapters(
@@ -210,6 +240,67 @@ fn method_matches(method: DecodeMethod, options: PlayerOptions) -> bool {
         HardwareAcceleration::Required => candidate.hardware == HardwareAcceleration::Required,
         HardwareAcceleration::Preferred | HardwareAcceleration::RequireHardware => true,
     }
+}
+
+/// Pick the adapter that should own the GUI renderer.
+///
+/// On Linux, prefer an adapter whose DRM primary device has a connected
+/// connector, so a hybrid laptop renders on the GPU driving its panel instead
+/// of a headless discrete GPU. Falls back to the first adapter in the given
+/// order when the display owner cannot be determined.
+pub fn preferred_display_adapter(adapters: &[wgpu::Adapter]) -> Option<&wgpu::Adapter> {
+    #[cfg(target_os = "linux")]
+    if let Some(adapter) = adapters
+        .iter()
+        .find(|adapter| adapter_has_connected_display(adapter))
+    {
+        return Some(adapter);
+    }
+    adapters.first()
+}
+
+#[cfg(target_os = "linux")]
+fn adapter_has_connected_display(adapter: &wgpu::Adapter) -> bool {
+    use video_player_core::ash::{self, vk};
+    use wgpu::hal::vulkan::Api;
+
+    let Some(raw) = (unsafe { adapter.as_hal::<Api>() }) else {
+        return false;
+    };
+    let shared = raw.shared_instance();
+    let instance = shared.raw_instance();
+    let physical = raw.raw_physical_device();
+    let Ok(extensions) = (unsafe { instance.enumerate_device_extension_properties(physical) })
+    else {
+        return false;
+    };
+    if !extensions.iter().any(|extension| {
+        extension.extension_name_as_c_str().ok() == Some(ash::ext::physical_device_drm::NAME)
+    }) {
+        return false;
+    }
+    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+    unsafe {
+        instance.get_physical_device_properties2(
+            physical,
+            &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drm),
+        );
+    }
+    if drm.has_primary == 0 {
+        return false;
+    }
+    let prefix = format!("card{}-", drm.primary_minor);
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(&prefix) {
+            return false;
+        }
+        std::fs::read_to_string(entry.path().join("status"))
+            .is_ok_and(|status| status.trim() == "connected")
+    })
 }
 
 /// Try each matching adapter and decoder method, preferring zero-copy paths,

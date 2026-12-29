@@ -35,9 +35,9 @@ use winit::{
 
 use crate::{
     Controls, DecodePath, HookError, InitialState, MediaInput, OverlayColors, Palette,
-    PlaybackState, PlayerRequest, PlayerTheme, SelectionHooks, SourceProvider, Strings,
-    VideoPlayer, playback_backends, select_player, select_player_with_hooks, surface_adapters,
-    wgpu,
+    PlaybackState, Player, PlayerRequest, PlayerTheme, SelectionHooks, SourceProvider, Strings,
+    VideoPlayer, playback_backends, preferred_display_adapter, request_render_device,
+    select_player, select_player_with_hooks, surface_adapters, wgpu,
 };
 
 /// Dynamic title provider for the built-in runner.
@@ -291,27 +291,47 @@ fn start(
         #[cfg(feature = "tracing")]
         tracing::info!(video = ?input.video(), "Probed video stream");
         let descriptor = wgpu::DeviceDescriptor::default();
-        let opened = if let Some(hooks) = selection_hooks.as_mut() {
-            block_on(select_player_with_hooks(
-                input,
-                &adapters,
+        if request.options.auto_decode.is_some() {
+            let adapter = preferred_display_adapter(&adapters)
+                .cloned()
+                .ok_or("no GPU adapter can present to this window")?;
+            let (device, queue) = block_on(request_render_device(
+                &adapter,
                 &descriptor,
                 request.options,
-                hooks.as_mut(),
-            ))?
+            ))?;
+            let player = Player::open_input_auto(
+                input,
+                &device,
+                &queue,
+                Some(&adapter),
+                &adapters,
+                request.options,
+            )?;
+            (adapter, Some(player), device, queue)
         } else {
-            block_on(select_player(
-                input,
-                &adapters,
-                &descriptor,
-                request.options,
-            ))?
-        };
-        let adapter = opened.adapter().clone();
-        let player = opened.into_player();
-        let device = player.device().clone();
-        let queue = player.queue().clone();
-        (adapter, Some(player), device, queue)
+            let opened = if let Some(hooks) = selection_hooks.as_mut() {
+                block_on(select_player_with_hooks(
+                    input,
+                    &adapters,
+                    &descriptor,
+                    request.options,
+                    hooks.as_mut(),
+                ))?
+            } else {
+                block_on(select_player(
+                    input,
+                    &adapters,
+                    &descriptor,
+                    request.options,
+                ))?
+            };
+            let adapter = opened.adapter().clone();
+            let player = opened.into_player();
+            let device = player.device().clone();
+            let queue = player.queue().clone();
+            (adapter, Some(player), device, queue)
+        }
     };
     let decode_path = player.as_ref().and_then(|player| {
         player

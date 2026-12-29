@@ -8,9 +8,9 @@ use std::{
 };
 
 use video_player_core::{
-    AudioOutput, DecodeMethod, Decoder, Error, FrameEvent, HardwareAcceleration, HardwareBackend,
-    InputMeter, InputOptions, MediaInput as CoreMediaInput, PlaybackInfo, PlaybackStatus,
-    PlayerOptions, VideoFrameInfo, VideoStreamInfo,
+    AudioOutput, AutoDecodeOptions, DecodeCapabilities, DecodeMethod, Decoder, Error, FrameEvent,
+    HardwareAcceleration, HardwareBackend, InputMeter, InputOptions, MediaInput as CoreMediaInput,
+    PlaybackInfo, PlaybackStatus, PlayerOptions, VideoFrameInfo, VideoStreamInfo,
 };
 
 #[cfg(target_os = "linux")]
@@ -60,11 +60,374 @@ struct PlaybackDevice {
     platform: i32,
 }
 
+fn configured_backend(
+    device: &wgpu::Device,
+    options: PlayerOptions,
+    decode_config: Option<Arc<vulkan::DecodeConfig>>,
+    platform: i32,
+) -> DecodeBackend {
+    let decode_config =
+        decode_config.filter(|_| options.hardware != HardwareAcceleration::Disabled);
+    #[cfg(target_os = "linux")]
+    let vaapi_device = (platform == 1 && options.hardware == HardwareAcceleration::Required)
+        .then(|| vaapi::render_node(device))
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    let vaapi_device = None;
+    #[cfg(windows)]
+    let d3d12_device = if platform == 2 {
+        d3d12::native_device(device)
+    } else {
+        0
+    };
+    #[cfg(not(windows))]
+    let d3d12_device = 0;
+    let class = match options.hardware {
+        HardwareAcceleration::Disabled => DecodeClass::Software,
+        HardwareAcceleration::Required => DecodeClass::HardwareZeroCopy,
+        _ => DecodeClass::HardwareReadback,
+    };
+    DecodeBackend {
+        platform,
+        hardware: options.hardware,
+        hardware_backend: options.hardware_backend,
+        vaapi_device,
+        d3d12_device,
+        decode_config,
+        device_key: "renderer".into(),
+        label: "configured decoder".into(),
+        class,
+    }
+}
+
+fn adapter_matches(adapter: &wgpu::Adapter, info: &wgpu::AdapterInfo) -> bool {
+    let other = adapter.get_info();
+    other.vendor == info.vendor
+        && other.device == info.device
+        && other.backend == info.backend
+        && other.name == info.name
+}
+
+fn resolve_target_info(
+    device: &wgpu::Device,
+    target_adapter: Option<&wgpu::Adapter>,
+) -> Option<wgpu::AdapterInfo> {
+    if let Some(adapter) = target_adapter {
+        return Some(adapter.get_info());
+    }
+    #[cfg(wgpu_30)]
+    {
+        Some(device.adapter_info())
+    }
+    #[cfg(wgpu_27)]
+    {
+        let _ = device;
+        None
+    }
+}
+
+fn block_on_adapters(
+    future: impl std::future::Future<Output = Vec<wgpu::Adapter>>,
+) -> Vec<wgpu::Adapter> {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread;
+
+    struct WakeThread(thread::Thread);
+    impl Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(WakeThread(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(adapters) => return adapters,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+fn enumerate_adapters_sync(options: PlayerOptions) -> Vec<wgpu::Adapter> {
+    let backends = crate::selection::backends(options);
+    #[cfg(wgpu_30)]
+    let instance = {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = backends;
+        wgpu::Instance::new(descriptor)
+    };
+    #[cfg(wgpu_27)]
+    let instance = {
+        let descriptor = wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        };
+        wgpu::Instance::new(&descriptor)
+    };
+    block_on_adapters(crate::enumerate_adapters(&instance, backends))
+}
+
+fn auto_decode_candidates(
+    input: &MediaInput,
+    target_device: &wgpu::Device,
+    target_adapter: Option<&wgpu::Adapter>,
+    adapters: &[wgpu::Adapter],
+) -> Vec<DecodeBackend> {
+    let capabilities: DecodeCapabilities = input.inner.capabilities();
+    let target_info = resolve_target_info(target_device, target_adapter);
+    let target_name = target_info
+        .as_ref()
+        .map_or_else(|| "renderer device".to_owned(), |info| info.name.clone());
+    let mut candidates = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        let target_node = crate::vaapi::render_node(target_device);
+        let target_key = target_node
+            .as_ref()
+            .and_then(|node| node.to_str().ok())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("renderer:{target_name}"));
+        if capabilities.vaapi {
+            let available = target_node.as_ref().map_or_else(
+                || video_player_core::platform_available(1, None),
+                |node| video_player_core::platform_available(1, Some(node)),
+            );
+            if available {
+                let location = target_node
+                    .as_ref()
+                    .and_then(|node| node.to_str().ok())
+                    .unwrap_or("default VA-API device");
+                candidates.push(DecodeBackend {
+                    platform: 1,
+                    hardware: HardwareAcceleration::Required,
+                    hardware_backend: HardwareBackend::Vaapi,
+                    vaapi_device: target_node.clone(),
+                    d3d12_device: 0,
+                    decode_config: None,
+                    device_key: target_key.clone(),
+                    label: format!("VA-API {location} ({target_name}, zero-copy)"),
+                    class: DecodeClass::HardwareZeroCopy,
+                });
+                candidates.push(DecodeBackend {
+                    platform: 1,
+                    hardware: HardwareAcceleration::RequireHardware,
+                    hardware_backend: HardwareBackend::Vaapi,
+                    vaapi_device: target_node.clone(),
+                    d3d12_device: 0,
+                    decode_config: None,
+                    device_key: target_key.clone(),
+                    label: format!("VA-API {location} ({target_name}, readback)"),
+                    class: DecodeClass::HardwareReadback,
+                });
+            }
+        }
+        if capabilities.vaapi {
+            let target_node_text = target_node
+                .as_ref()
+                .and_then(|node| node.to_str().ok())
+                .map(str::to_owned);
+            let mut others: Vec<&wgpu::Adapter> = adapters
+                .iter()
+                .filter(|adapter| {
+                    if target_info
+                        .as_ref()
+                        .is_some_and(|info| adapter_matches(adapter, info))
+                    {
+                        return false;
+                    }
+                    if let Some(target) = target_node_text.as_deref()
+                        && crate::vaapi::adapter_render_node(adapter)
+                            .and_then(|node| node.to_str().ok().map(str::to_owned))
+                            .as_deref()
+                            == Some(target)
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            others.sort_by_key(|adapter| match adapter.get_info().device_type {
+                wgpu::DeviceType::DiscreteGpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::VirtualGpu => 2,
+                wgpu::DeviceType::Other => 3,
+                wgpu::DeviceType::Cpu => 4,
+            });
+            let mut seen = vec![target_key.clone()];
+            for adapter in others {
+                let Some(node) = crate::vaapi::adapter_render_node(adapter) else {
+                    continue;
+                };
+                let key = node.to_string_lossy().into_owned();
+                if seen.contains(&key) || !video_player_core::platform_available(1, Some(&node)) {
+                    continue;
+                }
+                seen.push(key.clone());
+                let info = adapter.get_info();
+                candidates.push(DecodeBackend {
+                    platform: 1,
+                    hardware: HardwareAcceleration::RequireHardware,
+                    hardware_backend: HardwareBackend::Vaapi,
+                    vaapi_device: Some(node),
+                    d3d12_device: 0,
+                    decode_config: None,
+                    device_key: key.clone(),
+                    label: format!("VA-API {key} ({}, readback)", info.name),
+                    class: DecodeClass::HardwareReadback,
+                });
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if capabilities.d3d12 && video_player_core::platform_available(2, None) {
+            let key = format!("renderer:{target_name}");
+            let target_handle = d3d12::native_device(target_device);
+            candidates.push(DecodeBackend {
+                platform: 2,
+                hardware: HardwareAcceleration::Required,
+                hardware_backend: HardwareBackend::D3d12,
+                vaapi_device: None,
+                d3d12_device: target_handle,
+                decode_config: None,
+                device_key: key.clone(),
+                label: format!("D3D12 Video ({target_name}, zero-copy)"),
+                class: DecodeClass::HardwareZeroCopy,
+            });
+            candidates.push(DecodeBackend {
+                platform: 2,
+                hardware: HardwareAcceleration::RequireHardware,
+                hardware_backend: HardwareBackend::D3d12,
+                vaapi_device: None,
+                d3d12_device: target_handle,
+                decode_config: None,
+                device_key: key,
+                label: format!("D3D12 Video ({target_name}, readback)"),
+                class: DecodeClass::HardwareReadback,
+            });
+            candidates.push(DecodeBackend {
+                platform: 2,
+                hardware: HardwareAcceleration::RequireHardware,
+                hardware_backend: HardwareBackend::D3d12,
+                vaapi_device: None,
+                d3d12_device: 0,
+                decode_config: None,
+                device_key: "d3d12-default".into(),
+                label: "D3D12 Video (default adapter, readback)".into(),
+                class: DecodeClass::HardwareReadback,
+            });
+        }
+    }
+
+    if capabilities.software {
+        candidates.push(DecodeBackend {
+            platform: 0,
+            hardware: HardwareAcceleration::Disabled,
+            hardware_backend: HardwareBackend::Auto,
+            vaapi_device: None,
+            d3d12_device: 0,
+            decode_config: None,
+            device_key: "software".into(),
+            label: "FFmpeg software decoder".into(),
+            class: DecodeClass::Software,
+        });
+    }
+    candidates
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeClass {
+    HardwareZeroCopy,
+    HardwareReadback,
+    Software,
+}
+
+impl DecodeClass {
+    fn is_hardware(self) -> bool {
+        !matches!(self, Self::Software)
+    }
+
+    fn accepts(self, path: DecodePath) -> bool {
+        match self {
+            Self::HardwareZeroCopy => path.is_zero_copy(),
+            Self::HardwareReadback => path.is_hardware(),
+            Self::Software => matches!(path, DecodePath::SoftwareUpload),
+        }
+    }
+}
+
+/// One concrete FFmpeg decoder configuration that renders into the target
+/// (GUI) wgpu device. Hardware backends can decode on another GPU and upload
+/// through a CPU readback when direct import is unavailable.
+#[derive(Clone)]
+struct DecodeBackend {
+    platform: i32,
+    hardware: HardwareAcceleration,
+    hardware_backend: HardwareBackend,
+    vaapi_device: Option<std::ffi::CString>,
+    d3d12_device: usize,
+    decode_config: Option<Arc<vulkan::DecodeConfig>>,
+    device_key: String,
+    label: String,
+    class: DecodeClass,
+}
+
+struct AutoDecodeState {
+    policy: AutoDecodeOptions,
+    candidates: Vec<DecodeBackend>,
+    current: usize,
+    switches: u32,
+    exhausted: bool,
+    window_start: Option<Instant>,
+    window_delivered: u64,
+    window_skipped: u64,
+    warmup_until: Instant,
+}
+
+impl AutoDecodeState {
+    fn new(policy: AutoDecodeOptions, candidates: Vec<DecodeBackend>, current: usize) -> Self {
+        Self {
+            policy,
+            candidates,
+            current,
+            switches: 0,
+            exhausted: false,
+            window_start: None,
+            window_delivered: 0,
+            window_skipped: 0,
+            warmup_until: Instant::now() + policy.warmup,
+        }
+    }
+
+    fn next_index_after(&self, index: usize) -> Option<usize> {
+        let current = self.candidates.get(index)?;
+        if !current.class.is_hardware() {
+            return None;
+        }
+        for (next, candidate) in self.candidates.iter().enumerate().skip(index + 1) {
+            // Switching between readback and zero-copy on the same GPU cannot
+            // improve decode throughput; move to another device or software.
+            if candidate.class.is_hardware() && candidate.device_key == current.device_key {
+                continue;
+            }
+            return Some(next);
+        }
+        None
+    }
+}
+
 pub struct Player {
     // The FFmpeg contexts must drop before the Vulkan device and extension names.
     decoder: Decoder,
     renderer: video::Renderer,
-    decode_config: Option<Arc<vulkan::DecodeConfig>>,
+    backend: DecodeBackend,
+    auto: Option<AutoDecodeState>,
     options: PlayerOptions,
     audio: Option<AudioOutput>,
     video: VideoStreamInfo,
@@ -72,6 +435,7 @@ pub struct Player {
     last_decoded_frame: Option<VideoFrameInfo>,
     decoded_video_frames: u64,
     delivered_video_frames: u64,
+    skipped_video_frames: u64,
     decoded: VecDeque<VideoFrame>,
     clock: Duration,
     speed: f32,
@@ -177,13 +541,9 @@ impl MediaInput {
                 Err(error) => return Err(PrepareError { error, input: self }),
             };
         let (mut decoder, video, capabilities) = self.inner.into_parts();
-        let audio = match Player::start_decoder(
-            &mut decoder,
-            &gpu.device,
-            options,
-            gpu.decode_config.as_ref(),
-            gpu.platform,
-        ) {
+        let backend = configured_backend(&gpu.device, options, gpu.decode_config, gpu.platform);
+        let audio = match Player::start_decoder(&mut decoder, &gpu.device, options, &backend, true)
+        {
             Ok(audio) => audio,
             Err(error) => {
                 decoder.reset();
@@ -201,13 +561,80 @@ impl MediaInput {
             &gpu.device,
             &gpu.queue,
             options,
-            gpu.decode_config,
+            backend,
             audio,
         );
         match player.prepare_first_frame() {
             Ok(()) => Ok(PreparedPlayer { player }),
             Err(error) => {
                 // Close the failed decoder before its wgpu device is dropped.
+                player.decoder.reset();
+                let Player { decoder, video, .. } = player;
+                Err(PrepareError {
+                    error,
+                    input: MediaInput {
+                        inner: CoreMediaInput::from_parts(decoder, video, capabilities),
+                    },
+                })
+            }
+        }
+    }
+
+    /// Capabilities advertised by the FFmpeg shim for this input.
+    pub fn capabilities(&self) -> DecodeCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn prepare_backend_on_device(
+        self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        backend: DecodeBackend,
+        options: PlayerOptions,
+        auto: Option<AutoDecodeState>,
+    ) -> Result<PreparedPlayer, PrepareError> {
+        let (mut decoder, video, capabilities) = self.inner.into_parts();
+        let mut effective = options;
+        effective.hardware = backend.hardware;
+        effective.hardware_backend = backend.hardware_backend;
+        let audio = match Player::start_decoder(&mut decoder, device, effective, &backend, true) {
+            Ok(audio) => audio,
+            Err(error) => {
+                decoder.reset();
+                return Err(PrepareError {
+                    error,
+                    input: MediaInput {
+                        inner: CoreMediaInput::from_parts(decoder, video, capabilities),
+                    },
+                });
+            }
+        };
+        let class = backend.class;
+        let mut player =
+            Player::from_started(decoder, video, device, queue, effective, backend, audio);
+        player.auto = auto;
+        match player.prepare_first_frame() {
+            Ok(()) => {
+                let path = player
+                    .decoded
+                    .front()
+                    .map(|frame| frame.path)
+                    .expect("prepared frame is queued");
+                if !class.accepts(path) {
+                    player.decoder.reset();
+                    let Player { decoder, video, .. } = player;
+                    return Err(PrepareError {
+                        error: Error::Graphics(format!(
+                            "decoder produced {path:?}, expected {class:?}"
+                        )),
+                        input: MediaInput {
+                            inner: CoreMediaInput::from_parts(decoder, video, capabilities),
+                        },
+                    });
+                }
+                Ok(PreparedPlayer { player })
+            }
+            Err(error) => {
                 player.decoder.reset();
                 let Player { decoder, video, .. } = player;
                 Err(PrepareError {
@@ -405,6 +832,21 @@ impl Player {
         self.renderer.queue()
     }
 
+    /// Human-readable name of the currently active decoder backend.
+    pub fn decode_backend_name(&self) -> &str {
+        &self.backend.label
+    }
+
+    /// Number of runtime automatic decoder switches since opening.
+    pub fn auto_decode_switches(&self) -> u32 {
+        self.auto.as_ref().map_or(0, |auto| auto.switches)
+    }
+
+    /// Whether automatic decode-device selection is active for this player.
+    pub fn is_auto_decode(&self) -> bool {
+        self.auto.is_some()
+    }
+
     /// Open a local file or FFmpeg URL on an existing wgpu device. VA-API and
     /// D3D12 Video can share compatible GPU textures. Vulkan Video needs [Self::open_vulkan].
     /// The device and queue must belong to the same wgpu device.
@@ -433,6 +875,86 @@ impl Player {
             _ => 0,
         };
         Self::open_inner(input.inner, device, queue, options, None, platform)
+    }
+
+    /// Automatically select a decoder for `input` while keeping all output
+    /// textures on `target_device`/`target_queue` (the GUI renderer device).
+    ///
+    /// Preferences are: zero-copy hardware decoding on the target device,
+    /// hardware decoding with readback on the target device, hardware decoding
+    /// on other adapters with readback/upload, then software decoding. While
+    /// playing, poor frame delivery switches to the next fallback backend.
+    pub fn open_input_auto(
+        input: MediaInput,
+        target_device: &wgpu::Device,
+        target_queue: &wgpu::Queue,
+        target_adapter: Option<&wgpu::Adapter>,
+        adapters: &[wgpu::Adapter],
+        options: PlayerOptions,
+    ) -> Result<Self, Error> {
+        let policy = options.auto_decode.unwrap_or_default();
+        let mut options = options;
+        options.auto_decode = Some(policy);
+        let candidates = auto_decode_candidates(&input, target_device, target_adapter, adapters);
+        if candidates.is_empty() {
+            return Err(Error::Hardware(
+                "no decoder is available for automatic selection",
+            ));
+        }
+        let mut input = input;
+        let mut last_error = Error::Hardware("no automatic decoder succeeded");
+        for (index, backend) in candidates.iter().cloned().enumerate() {
+            #[cfg(feature = "tracing")]
+            tracing::info!(
+                candidate = %backend.label,
+                class = ?backend.class,
+                "Trying automatic decoder"
+            );
+            let auto = Some(AutoDecodeState::new(policy, candidates.clone(), index));
+            match input.prepare_backend_on_device(
+                target_device,
+                target_queue,
+                backend.clone(),
+                options,
+                auto,
+            ) {
+                Ok(prepared) => {
+                    #[cfg(feature = "tracing")]
+                    {
+                        let path = prepared.first_frame().path;
+                        tracing::info!(
+                            candidate = %backend.label,
+                            path = ?path,
+                            "Selected automatic decoder"
+                        );
+                    }
+                    return Ok(prepared.into_player());
+                }
+                Err(failed) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        candidate = %backend.label,
+                        error = %failed.error,
+                        "Automatic decoder attempt failed"
+                    );
+                    last_error = failed.error;
+                    input = failed.input;
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Like [`open_input_auto`](Self::open_input_auto), enumerating available
+    /// adapters internally when the caller only has the GUI device.
+    pub fn open_input_auto_on_device(
+        input: MediaInput,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        options: PlayerOptions,
+    ) -> Result<Self, Error> {
+        let adapters = enumerate_adapters_sync(options);
+        Self::open_input_auto(input, device, queue, None, &adapters, options)
     }
 
     /// Open a local file or FFmpeg URL on an existing wgpu device, using software decoding.
@@ -498,23 +1020,10 @@ impl Player {
         platform: i32,
     ) -> Result<Self, Error> {
         let (mut decoder, video, _) = input.into_parts();
-        let decode_config =
-            decode_config.filter(|_| options.hardware != HardwareAcceleration::Disabled);
-        let audio = Self::start_decoder(
-            &mut decoder,
-            device,
-            options,
-            decode_config.as_ref(),
-            platform,
-        )?;
+        let backend = configured_backend(device, options, decode_config, platform);
+        let audio = Self::start_decoder(&mut decoder, device, options, &backend, true)?;
         Ok(Self::from_started(
-            decoder,
-            video,
-            device,
-            queue,
-            options,
-            decode_config,
-            audio,
+            decoder, video, device, queue, options, backend, audio,
         ))
     }
 
@@ -522,8 +1031,8 @@ impl Player {
         decoder: &mut Decoder,
         device: &wgpu::Device,
         options: PlayerOptions,
-        decode_config: Option<&Arc<vulkan::DecodeConfig>>,
-        platform: i32,
+        backend: &DecodeBackend,
+        open_audio: bool,
     ) -> Result<Option<AudioOutput>, Error> {
         if !options.volume.is_finite() || options.volume < 0.0 {
             return Err(Error::Configuration(
@@ -534,35 +1043,20 @@ impl Player {
             options.hardware,
             HardwareAcceleration::Required | HardwareAcceleration::RequireHardware
         );
-        if strict && decode_config.is_none() && platform == 0 {
+        if strict && backend.decode_config.is_none() && backend.platform == 0 {
             return Err(Error::Hardware("no hardware decoder was configured"));
         }
-        #[cfg(target_os = "linux")]
-        let vaapi_device = (platform == 1 && options.hardware == HardwareAcceleration::Required)
-            .then(|| vaapi::render_node(device))
-            .flatten();
-        #[cfg(target_os = "linux")]
-        let vaapi_device = vaapi_device.as_deref();
-        #[cfg(not(target_os = "linux"))]
-        let vaapi_device = None;
-        #[cfg(windows)]
-        let d3d12_device = if platform == 2 {
-            crate::d3d12::native_device(device)
-        } else {
-            0
-        };
-        #[cfg(not(windows))]
-        let d3d12_device = 0;
-        let vk = decode_config.map(|config| config.native());
+        let vk = backend.decode_config.as_ref().map(|config| config.native());
+        let _ = device;
         decoder.start(
             options.audio,
             strict,
             vk.as_ref(),
-            platform,
-            vaapi_device,
-            d3d12_device,
+            backend.platform,
+            backend.vaapi_device.as_deref(),
+            backend.d3d12_device,
         )?;
-        let audio = if decoder.has_audio() {
+        let audio = if open_audio && decoder.has_audio() {
             Some(AudioOutput::open(options.volume)?)
         } else {
             None
@@ -576,14 +1070,15 @@ impl Player {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         options: PlayerOptions,
-        decode_config: Option<Arc<vulkan::DecodeConfig>>,
+        backend: DecodeBackend,
         audio: Option<AudioOutput>,
     ) -> Self {
         let input_meter = InputMeter::new(Instant::now(), decoder.input_counters());
         Self {
             decoder,
             renderer: video::Renderer::new(device, queue, options.buffered_frames.get()),
-            decode_config,
+            backend,
+            auto: None,
             options,
             audio,
             video,
@@ -591,6 +1086,7 @@ impl Player {
             last_decoded_frame: None,
             decoded_video_frames: 0,
             delivered_video_frames: 0,
+            skipped_video_frames: 0,
             decoded: VecDeque::new(),
             clock: Duration::ZERO,
             speed: 1.0,
@@ -772,6 +1268,8 @@ impl Player {
             queued_video_frames: self.decoded.len() + usize::from(self.seek_frame.is_some()),
             decoded_video_frames: self.decoded_video_frames,
             delivered_video_frames: self.delivered_video_frames,
+            skipped_video_frames: self.skipped_video_frames,
+            auto_decode_switches: self.auto.as_ref().map_or(0, |auto| auto.switches),
             last_decoded_frame: self.last_decoded_frame,
             input: self
                 .input_meter
@@ -797,7 +1295,162 @@ impl Player {
                 self.pause();
             }
         }
+        if result.is_ok()
+            && let Err(error) = self.monitor_auto_decode()
+        {
+            self.failed = true;
+            self.pause();
+            return Err(error);
+        }
         result
+    }
+
+    fn monitor_auto_decode(&mut self) -> Result<(), Error> {
+        let Some(auto) = self.auto.as_ref() else {
+            return Ok(());
+        };
+        if auto.exhausted {
+            return Ok(());
+        }
+        let policy = auto.policy;
+        let active = self.is_playing() && !self.seeking && !self.eof && !self.is_finished();
+        if !active {
+            if let Some(auto) = self.auto.as_mut() {
+                auto.window_start = None;
+            }
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now < auto.warmup_until {
+            if let Some(auto) = self.auto.as_mut() {
+                auto.window_start = None;
+            }
+            return Ok(());
+        }
+        let Some(start) = auto.window_start else {
+            let auto = self.auto.as_mut().expect("auto state exists");
+            auto.window_start = Some(now);
+            auto.window_delivered = self.delivered_video_frames;
+            auto.window_skipped = self.skipped_video_frames;
+            return Ok(());
+        };
+        let elapsed = now.duration_since(start);
+        if elapsed < policy.sample_window {
+            return Ok(());
+        }
+        let frames = self
+            .delivered_video_frames
+            .saturating_sub(auto.window_delivered);
+        let skips = self
+            .skipped_video_frames
+            .saturating_sub(auto.window_skipped);
+        {
+            let auto = self.auto.as_mut().expect("auto state exists");
+            auto.window_start = Some(now);
+            auto.window_delivered = self.delivered_video_frames;
+            auto.window_skipped = self.skipped_video_frames;
+        }
+        let stream_fps = self
+            .last_decoded_frame
+            .map(|frame| {
+                let micros = frame.duration.as_micros() as f32;
+                if micros > 0.0 {
+                    1_000_000.0 / micros
+                } else {
+                    30.0
+                }
+            })
+            .unwrap_or(30.0);
+        let target_fps = policy.target_fps(stream_fps, self.speed);
+        let observed = frames as f32 / elapsed.as_secs_f32().max(0.001);
+        let skip_ratio = if frames + skips > 0 {
+            skips as f32 / (frames + skips) as f32
+        } else {
+            0.0
+        };
+        if observed + 0.5 < target_fps || (skips > 0 && skip_ratio > 0.1) {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                observed_fps = observed,
+                target_fps,
+                skipped_frames = skips,
+                current = %self.backend.label,
+                "Automatic decoder performance below target"
+            );
+            self.switch_auto_decode()?;
+        }
+        Ok(())
+    }
+
+    fn switch_auto_decode(&mut self) -> Result<(), Error> {
+        let Some(auto) = self.auto.as_ref() else {
+            return Ok(());
+        };
+        let mut index = auto.current;
+        let mut last_error = None;
+        loop {
+            let Some(next) = self
+                .auto
+                .as_ref()
+                .and_then(|auto| auto.next_index_after(index))
+            else {
+                if let Some(auto) = self.auto.as_mut() {
+                    auto.exhausted = true;
+                }
+                return match last_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
+            };
+            let backend = self.auto.as_ref().expect("auto state exists").candidates[next].clone();
+            let position = self.position();
+            self.decoder.reset();
+            let mut options = self.options;
+            options.hardware = backend.hardware;
+            options.hardware_backend = backend.hardware_backend;
+            let device = self.renderer.device().clone();
+            match Self::start_decoder(&mut self.decoder, &device, options, &backend, false) {
+                Ok(_) => {
+                    if self.audio.is_none() && options.audio && self.decoder.has_audio() {
+                        match AudioOutput::open(options.volume) {
+                            Ok(audio) => self.audio = Some(audio),
+                            Err(error) => {
+                                self.decoder.reset();
+                                last_error = Some(error);
+                                index = next;
+                                continue;
+                            }
+                        }
+                    }
+                    let previous = std::mem::replace(&mut self.backend, backend);
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = previous;
+                    self.options = options;
+                    self.last_decoded_frame = None;
+                    self.failed = false;
+                    if let Some(auto) = self.auto.as_mut() {
+                        auto.current = next;
+                        auto.switches = auto.switches.saturating_add(1);
+                        auto.window_start = None;
+                        auto.warmup_until = Instant::now() + auto.policy.warmup;
+                        auto.exhausted = false;
+                    }
+                    self.seek(position)?;
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        from = %previous.label,
+                        to = %self.backend.label,
+                        "Switched automatic decoder"
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.decoder.reset();
+                    last_error = Some(error);
+                    index = next;
+                }
+            }
+        }
     }
 
     fn update_inner(&mut self) -> Result<Option<VideoFrame>, Error> {
@@ -865,12 +1518,13 @@ impl Player {
                     && self.delivered_video_frames > 0
                     && self.next_video_pts <= self.position()
                 {
+                    self.skipped_video_frames = self.skipped_video_frames.saturating_add(1);
                     return Ok(None);
                 }
                 let (texture, path) = self.renderer.render(
                     &mut self.decoder,
                     info,
-                    self.decode_config.as_ref(),
+                    self.backend.decode_config.as_ref(),
                     self.options.hardware == HardwareAcceleration::Required,
                 )?;
                 let frame = VideoFrame {
@@ -960,5 +1614,65 @@ impl Player {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backend(key: &str, class: DecodeClass) -> DecodeBackend {
+        DecodeBackend {
+            platform: 0,
+            hardware: match class {
+                DecodeClass::Software => HardwareAcceleration::Disabled,
+                DecodeClass::HardwareZeroCopy => HardwareAcceleration::Required,
+                DecodeClass::HardwareReadback => HardwareAcceleration::RequireHardware,
+            },
+            hardware_backend: HardwareBackend::Auto,
+            vaapi_device: None,
+            d3d12_device: 0,
+            decode_config: None,
+            device_key: key.into(),
+            label: key.into(),
+            class,
+        }
+    }
+
+    #[test]
+    fn auto_fallback_skips_same_device_and_reaches_software() {
+        let candidates = vec![
+            backend("gpu-a", DecodeClass::HardwareZeroCopy),
+            backend("gpu-a", DecodeClass::HardwareReadback),
+            backend("gpu-b", DecodeClass::HardwareReadback),
+            backend("software", DecodeClass::Software),
+        ];
+        let state = AutoDecodeState::new(AutoDecodeOptions::default(), candidates, 0);
+        assert_eq!(state.next_index_after(0), Some(2));
+        assert_eq!(state.next_index_after(2), Some(3));
+        assert_eq!(state.next_index_after(3), None);
+
+        let readback = AutoDecodeState::new(
+            AutoDecodeOptions::default(),
+            vec![
+                backend("gpu-a", DecodeClass::HardwareZeroCopy),
+                backend("gpu-a", DecodeClass::HardwareReadback),
+                backend("gpu-b", DecodeClass::HardwareReadback),
+                backend("software", DecodeClass::Software),
+            ],
+            1,
+        );
+        assert_eq!(readback.next_index_after(1), Some(2));
+    }
+
+    #[test]
+    fn decode_classes_accept_only_expected_paths() {
+        assert!(DecodeClass::HardwareZeroCopy.accepts(DecodePath::VaapiZeroCopy));
+        assert!(!DecodeClass::HardwareZeroCopy.accepts(DecodePath::VaapiReadback));
+        assert!(DecodeClass::HardwareReadback.accepts(DecodePath::VaapiReadback));
+        assert!(DecodeClass::HardwareReadback.accepts(DecodePath::D3d12ZeroCopy));
+        assert!(!DecodeClass::HardwareReadback.accepts(DecodePath::SoftwareUpload));
+        assert!(DecodeClass::Software.accepts(DecodePath::SoftwareUpload));
+        assert!(!DecodeClass::Software.accepts(DecodePath::VaapiReadback));
     }
 }

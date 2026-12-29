@@ -264,8 +264,7 @@ impl VideoPlayerBuilder {
             if let Some((device, queue)) = config.device.clone() {
                 let input =
                     MediaInput::open_with_options(&config.request.source, &config.request.media)?;
-                let opened =
-                    Player::open_input_on_device(input, &device, &queue, config.request.options)?;
+                let opened = open_input_on_target(input, &device, &queue, config.request.options)?;
                 widget.bind_device(opened.device(), opened.queue());
                 player = Some(opened);
             }
@@ -637,9 +636,9 @@ impl VideoPlayer {
                 self.controller.push_event(PlaybackEvent::SourceChanged);
                 let events = self.controller.take_events();
                 let input = MediaInput::open_with_options(&request.source, &request.media);
-                let mut player = match input.and_then(|input| {
-                    Player::open_input_on_device(input, device, queue, request.options)
-                }) {
+                let mut player = match input
+                    .and_then(|input| open_input_on_target(input, device, queue, request.options))
+                {
                     Ok(player) => player,
                     Err(error) => {
                         for event in events {
@@ -1389,9 +1388,9 @@ impl VideoPlayer {
             return Ok(());
         };
         let input = MediaInput::open_with_options(&source.request.source, &source.request.media);
-        match input.and_then(|input| {
-            Player::open_input_on_device(input, &device, &queue, source.request.options)
-        }) {
+        match input
+            .and_then(|input| open_input_on_target(input, &device, &queue, source.request.options))
+        {
             Ok(mut player) => {
                 let events = self.controller.take_events();
                 let mut controller = PlaybackController::new();
@@ -1433,6 +1432,19 @@ impl VideoPlayer {
         let delivered = player.playback_info().delivered_video_frames;
         self.controller.sync_events(status, finished, delivered);
         Ok(())
+    }
+}
+
+fn open_input_on_target(
+    input: MediaInput,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    options: PlayerOptions,
+) -> Result<Player, Error> {
+    if options.auto_decode.is_some() {
+        Player::open_input_auto_on_device(input, device, queue, options)
+    } else {
+        Player::open_input_on_device(input, device, queue, options)
     }
 }
 

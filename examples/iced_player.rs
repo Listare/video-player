@@ -22,9 +22,9 @@ use iced::{
 use std::path::PathBuf;
 use tracing::{info, warn};
 use video_player::iced::{
-    Controls, DecoderCandidate, Error as PlayerError, Icon, InitialState, OpenedPlayer,
-    PlaybackStatusKind, PlayerAction, PlayerRequest, PlayerTheme, SelectionHooks, Strings,
-    VideoMessage, VideoPlayer, format_time, runner,
+    AutoDecodeOptions, Controls, DecoderCandidate, Error as PlayerError, Icon, InitialState,
+    OpenedPlayer, PlaybackStatusKind, PlayerAction, PlayerRequest, PlayerTheme, SelectionHooks,
+    Strings, VideoMessage, VideoPlayer, format_time, runner,
 };
 use video_player::wgpu27 as backend;
 
@@ -111,6 +111,12 @@ struct Cli {
     /// Try software decoding only.
     #[arg(long, group = "acceleration")]
     software: bool,
+    /// Automatically choose the decode device/GPU and switch when performance drops.
+    #[arg(long)]
+    auto_decode: bool,
+    /// Minimum delivered FPS for automatic decode mode.
+    #[arg(long, requires = "auto_decode")]
+    auto_min_fps: Option<f32>,
 }
 
 fn main() -> iced::Result {
@@ -136,6 +142,13 @@ fn main() -> iced::Result {
         },
         hardware_backend: args.hw_backend,
         audio: !args.mute,
+        auto_decode: args.auto_decode.then(|| {
+            let mut auto = AutoDecodeOptions::default();
+            if let Some(min_fps) = args.auto_min_fps {
+                auto.min_fps = min_fps;
+            }
+            auto
+        }),
         ..Default::default()
     };
     let request = PlayerRequest::new(args.source)

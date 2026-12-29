@@ -638,6 +638,65 @@ pub(crate) fn transition(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PhysicalDeviceInfo {
+    pub index: u32,
+    pub name: String,
+    pub luid: Option<(u32, i32)>,
+}
+
+pub(crate) fn enumerate_physical_devices() -> Vec<PhysicalDeviceInfo> {
+    let Ok(entry) = (unsafe { ash::Entry::load() }) else {
+        return Vec::new();
+    };
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+    let create_info = vk::InstanceCreateInfo::default().application_info(&app);
+    let Ok(instance) = (unsafe { entry.create_instance(&create_info, None) }) else {
+        return Vec::new();
+    };
+    let mut devices = Vec::new();
+    if let Ok(physicals) = unsafe { instance.enumerate_physical_devices() } {
+        for (index, physical) in physicals.into_iter().enumerate() {
+            let mut id_props = vk::PhysicalDeviceIDProperties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+            unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+            let props = props2.properties;
+            if props.device_type == vk::PhysicalDeviceType::CPU {
+                continue;
+            }
+            let Ok(name_cstr) = props.device_name_as_c_str() else {
+                continue;
+            };
+            let name = name_cstr.to_string_lossy().trim().to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let luid = (id_props.device_luid_valid != 0).then(|| {
+                let low = u32::from_le_bytes([
+                    id_props.device_luid[0],
+                    id_props.device_luid[1],
+                    id_props.device_luid[2],
+                    id_props.device_luid[3],
+                ]);
+                let high = i32::from_le_bytes([
+                    id_props.device_luid[4],
+                    id_props.device_luid[5],
+                    id_props.device_luid[6],
+                    id_props.device_luid[7],
+                ]);
+                (low, high)
+            });
+            devices.push(PhysicalDeviceInfo {
+                index: index as u32,
+                name,
+                luid,
+            });
+        }
+    }
+    unsafe { instance.destroy_instance(None) };
+    devices
+}
+
 #[cfg(any(feature = "tracing", test))]
 pub(crate) fn adapter_name(device: &wgpu::Device) -> Option<String> {
     let hal = unsafe { device.as_hal::<Api>() }?;

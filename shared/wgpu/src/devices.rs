@@ -53,6 +53,26 @@ impl DecodeBackend {
         candidate
     }
 
+    fn with_device(
+        method: DecodeMethod,
+        node: Option<std::ffi::CString>,
+        device_key: String,
+        device_name: Option<String>,
+    ) -> Self {
+        let label = match &device_name {
+            Some(name) => format!("{method:?} ({name})"),
+            None => format!("{method:?}"),
+        };
+        Self {
+            method,
+            node,
+            decode_config: None,
+            device_key,
+            device_name,
+            label,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn set_node(&mut self, node: std::ffi::CString, adapter_name: Option<&str>) {
         let node_str = node.to_string_lossy().into_owned();
@@ -253,6 +273,10 @@ pub(crate) fn format_grouped_candidates(candidates: &[DecodeBackend]) -> String 
         .join("; ")
 }
 
+fn luid_key(luid: (u32, i32)) -> String {
+    format!("luid:{:08x}:{:08x}", luid.1 as u32, luid.0)
+}
+
 fn candidates(
     caps: DecodeCapabilities,
     device: &wgpu::Device,
@@ -261,6 +285,19 @@ fn candidates(
     renderer_name: Option<&str>,
 ) -> Vec<DecodeBackend> {
     let mut result = Vec::new();
+    let mut vk_devices = crate::vulkan::enumerate_physical_devices();
+
+    #[cfg(windows)]
+    let (dxgi_adapters, renderer_luid) = {
+        let renderer_luid = crate::d3d12::device_luid(device);
+        let mut adapters = crate::d3d12::enumerate_adapters();
+        if let Some(luid) = renderer_luid {
+            adapters.sort_by_key(|a| usize::from(a.luid != luid));
+            vk_devices.sort_by_key(|d| usize::from(d.luid != Some(luid)));
+        }
+        (adapters, renderer_luid)
+    };
+
     // Shared Vulkan Video images require a VulkanDevice, which a plain
     // renderer device cannot supply.
     for method in methods(caps, |backend| {
@@ -277,6 +314,130 @@ fn candidates(
     .into_iter()
     .filter(|&method| selection.allows(method))
     {
+        #[cfg(windows)]
+        {
+            const VENDOR_NVIDIA: u32 = 0x10de;
+            const VENDOR_INTEL: u32 = 0x8086;
+            const VENDOR_AMD: u32 = 0x1002;
+
+            match method {
+                DecodeMethod::ZeroCopy(HardwareBackend::D3d12) => {
+                    let key = renderer_luid
+                        .map(luid_key)
+                        .unwrap_or_else(|| format!("{:?}", method.backend()));
+                    let name = renderer_luid
+                        .and_then(|luid| {
+                            dxgi_adapters
+                                .iter()
+                                .find(|a| a.luid == luid)
+                                .map(|a| a.name.clone())
+                        })
+                        .or_else(|| renderer_name.map(str::to_owned));
+                    result.push(DecodeBackend::with_device(method, None, key, name));
+                    continue;
+                }
+                DecodeMethod::Readback(
+                    HardwareBackend::D3d12 | HardwareBackend::D3d11va | HardwareBackend::Dxva2,
+                ) if !dxgi_adapters.is_empty() => {
+                    for adapter in &dxgi_adapters {
+                        let node = std::ffi::CString::new(adapter.index.to_string()).ok();
+                        result.push(DecodeBackend::with_device(
+                            method,
+                            node,
+                            luid_key(adapter.luid),
+                            Some(adapter.name.clone()),
+                        ));
+                    }
+                    continue;
+                }
+                DecodeMethod::Readback(HardwareBackend::Cuda) if !dxgi_adapters.is_empty() => {
+                    // CUDA device indices are 0-based among NVIDIA GPUs in original enumeration order.
+                    for adapter in &dxgi_adapters {
+                        if adapter.vendor_id != VENDOR_NVIDIA {
+                            continue;
+                        }
+                        let cuda_index = dxgi_adapters
+                            .iter()
+                            .filter(|other| {
+                                other.vendor_id == VENDOR_NVIDIA && other.index < adapter.index
+                            })
+                            .count();
+                        let node = std::ffi::CString::new(cuda_index.to_string()).ok();
+                        result.push(DecodeBackend::with_device(
+                            method,
+                            node,
+                            luid_key(adapter.luid),
+                            Some(adapter.name.clone()),
+                        ));
+                    }
+                    continue;
+                }
+                DecodeMethod::Readback(HardwareBackend::Qsv) if !dxgi_adapters.is_empty() => {
+                    for adapter in &dxgi_adapters {
+                        if adapter.vendor_id != VENDOR_INTEL {
+                            continue;
+                        }
+                        let node = std::ffi::CString::new(adapter.index.to_string()).ok();
+                        result.push(DecodeBackend::with_device(
+                            method,
+                            node,
+                            luid_key(adapter.luid),
+                            Some(adapter.name.clone()),
+                        ));
+                    }
+                    continue;
+                }
+                DecodeMethod::Readback(HardwareBackend::Amf) if !dxgi_adapters.is_empty() => {
+                    for adapter in &dxgi_adapters {
+                        if adapter.vendor_id != VENDOR_AMD {
+                            continue;
+                        }
+                        let node = std::ffi::CString::new(adapter.index.to_string()).ok();
+                        result.push(DecodeBackend::with_device(
+                            method,
+                            node,
+                            luid_key(adapter.luid),
+                            Some(adapter.name.clone()),
+                        ));
+                    }
+                    continue;
+                }
+                DecodeMethod::Readback(HardwareBackend::Vulkan) if !vk_devices.is_empty() => {
+                    for vk in &vk_devices {
+                        let matched = vk
+                            .luid
+                            .and_then(|luid| dxgi_adapters.iter().find(|a| a.luid == luid));
+                        let key = matched
+                            .map(|a| luid_key(a.luid))
+                            .or_else(|| vk.luid.map(luid_key))
+                            .unwrap_or_else(|| vk.name.clone());
+                        let name = matched
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| vk.name.clone());
+                        let node = std::ffi::CString::new(vk.index.to_string()).ok();
+                        result.push(DecodeBackend::with_device(method, node, key, Some(name)));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        #[cfg(not(windows))]
+        if method == DecodeMethod::Readback(HardwareBackend::Vulkan) && !vk_devices.is_empty() {
+            for vk in &vk_devices {
+                let key = vk.luid.map(luid_key).unwrap_or_else(|| vk.name.clone());
+                let node = std::ffi::CString::new(vk.index.to_string()).ok();
+                result.push(DecodeBackend::with_device(
+                    method,
+                    node,
+                    key,
+                    Some(vk.name.clone()),
+                ));
+            }
+            continue;
+        }
+
         result.push(DecodeBackend::new_with_device_name(
             method,
             device,

@@ -15,6 +15,56 @@ pub(crate) fn native_device(device: &wgpu::Device) -> usize {
     unsafe { device.as_hal::<Api>() }.map_or(0, |hal| hal.raw_device().as_raw() as usize)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DxgiAdapter {
+    pub index: u32,
+    pub name: String,
+    pub vendor_id: u32,
+    pub luid: (u32, i32),
+}
+
+pub(crate) fn device_luid(device: &wgpu::Device) -> Option<(u32, i32)> {
+    let hal = unsafe { device.as_hal::<Api>() }?;
+    let luid = unsafe { hal.raw_device().GetAdapterLuid() };
+    Some((luid.LowPart, luid.HighPart))
+}
+
+pub(crate) fn enumerate_adapters() -> Vec<DxgiAdapter> {
+    let Ok(factory) = (unsafe { dxgi_api::CreateDXGIFactory1::<dxgi_api::IDXGIFactory1>() }) else {
+        return Vec::new();
+    };
+    let mut adapters = Vec::new();
+    for index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & dxgi_api::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len])
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        adapters.push(DxgiAdapter {
+            index,
+            name,
+            vendor_id: desc.VendorId,
+            luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+        });
+    }
+    adapters
+}
+
 #[cfg(any(feature = "tracing", test))]
 pub(crate) fn adapter_name(device: &wgpu::Device) -> Option<String> {
     let hal = unsafe { device.as_hal::<Api>() }?;

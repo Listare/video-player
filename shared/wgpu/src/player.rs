@@ -1413,6 +1413,7 @@ mod tests {
             node: None,
             decode_config: None,
             device_key: key.into(),
+            device_name: None,
             label: key.into(),
         }
     }

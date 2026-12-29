@@ -1,6 +1,9 @@
 use wgpu::hal::dx12::{Api, Device};
 use windows::{
-    Win32::Graphics::{Direct3D12 as dx, Dxgi::Common as dxgi},
+    Win32::Graphics::{
+        Direct3D12 as dx,
+        Dxgi::{self as dxgi_api, Common as dxgi},
+    },
     core::Interface,
 };
 
@@ -10,6 +13,24 @@ use crate::video;
 
 pub(crate) fn native_device(device: &wgpu::Device) -> usize {
     unsafe { device.as_hal::<Api>() }.map_or(0, |hal| hal.raw_device().as_raw() as usize)
+}
+
+#[cfg(any(feature = "tracing", test))]
+pub(crate) fn adapter_name(device: &wgpu::Device) -> Option<String> {
+    let hal = unsafe { device.as_hal::<Api>() }?;
+    let luid = unsafe { hal.raw_device().GetAdapterLuid() };
+    let factory: dxgi_api::IDXGIFactory4 = unsafe { dxgi_api::CreateDXGIFactory1() }.ok()?;
+    let adapter: dxgi_api::IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(luid) }.ok()?;
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    let len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..len])
+        .trim()
+        .to_owned();
+    (!name.is_empty()).then_some(name)
 }
 
 pub(crate) struct Frame {

@@ -22,6 +22,6 @@ ash = "0.38"
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 [package.metadata.docs.rs]
 all-features = true

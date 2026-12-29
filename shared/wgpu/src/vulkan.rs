@@ -637,3 +637,20 @@ pub(crate) fn transition(
     }
     Ok(())
 }
+
+#[cfg(any(feature = "tracing", test))]
+pub(crate) fn adapter_name(device: &wgpu::Device) -> Option<String> {
+    let hal = unsafe { device.as_hal::<Api>() }?;
+    let props = unsafe {
+        hal.shared_instance()
+            .raw_instance()
+            .get_physical_device_properties(hal.raw_physical_device())
+    };
+    let name = props
+        .device_name_as_c_str()
+        .ok()?
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    (!name.is_empty()).then_some(name)
+}

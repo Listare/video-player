@@ -9,6 +9,7 @@ pub(super) struct DecodeBackend {
     pub node: Option<std::ffi::CString>,
     pub decode_config: Option<Arc<vulkan::DecodeConfig>>,
     pub device_key: String,
+    pub device_name: Option<String>,
     pub label: String,
 }
 
@@ -19,6 +20,7 @@ impl DecodeBackend {
             node: None,
             decode_config: None,
             device_key: format!("{:?}", method.backend()),
+            device_name: (method == DecodeMethod::Software).then(|| "CPU".to_owned()),
             label: format!("{method:?}"),
         }
     }
@@ -28,20 +30,37 @@ impl DecodeBackend {
         _device: &wgpu::Device,
         config: Option<Arc<vulkan::DecodeConfig>>,
     ) -> Self {
+        Self::new_with_device_name(method, _device, config, None)
+    }
+
+    fn new_with_device_name(
+        method: DecodeMethod,
+        _device: &wgpu::Device,
+        config: Option<Arc<vulkan::DecodeConfig>>,
+        renderer_name: Option<&str>,
+    ) -> Self {
         let mut candidate = Self::explicit(method);
         candidate.decode_config = config;
+        if method.is_zero_copy() {
+            candidate.device_name = renderer_name.map(str::to_owned);
+        }
         #[cfg(target_os = "linux")]
         if method.backend() == Some(HardwareBackend::Vaapi)
             && let Some(node) = crate::vaapi::render_node(_device)
         {
-            candidate.set_node(node);
+            candidate.set_node(node, renderer_name);
         }
         candidate
     }
 
     #[cfg(target_os = "linux")]
-    fn set_node(&mut self, node: std::ffi::CString) {
-        self.device_key = node.to_string_lossy().into_owned();
+    fn set_node(&mut self, node: std::ffi::CString, adapter_name: Option<&str>) {
+        let node_str = node.to_string_lossy().into_owned();
+        self.device_key = node_str.clone();
+        self.device_name = Some(match adapter_name {
+            Some(name) if !name.is_empty() => format!("{name} ({node_str})"),
+            _ => node_str,
+        });
         self.label = format!("{:?} {}", self.method, self.device_key);
         self.node = Some(node);
     }
@@ -136,7 +155,17 @@ impl SelectionOptions {
         options: PlayerOptions,
         mut observer: Option<(&wgpu::Adapter, &mut dyn SelectionHooks)>,
     ) -> Result<PreparedPlayer, Error> {
-        let mut candidates = candidates(input.capabilities(), device, adapters, self);
+        #[cfg(any(feature = "tracing", test))]
+        let renderer_name = renderer_device_name(device, observer.as_ref().map(|(a, _)| *a));
+        #[cfg(not(any(feature = "tracing", test)))]
+        let renderer_name: Option<String> = None;
+        let mut candidates = candidates(
+            input.capabilities(),
+            device,
+            adapters,
+            self,
+            renderer_name.as_deref(),
+        );
         fn describe(adapter: &wgpu::Adapter, method: DecodeMethod) -> DecoderCandidate<'_> {
             DecoderCandidate {
                 adapter,
@@ -149,14 +178,11 @@ impl SelectionOptions {
             candidates.sort_by_key(|b| hooks.rank(&describe(adapter, b.method)));
         }
         #[cfg(feature = "tracing")]
-        {
-            let labels: Vec<&str> = candidates.iter().map(|b| b.label.as_str()).collect();
-            tracing::info!(
-                candidates = ?labels,
-                runtime_monitoring = self.runtime.is_some(),
-                "Prepared decoder candidates"
-            );
-        }
+        tracing::info!(
+            candidates = %format_grouped_candidates(&candidates),
+            runtime_monitoring = self.runtime.is_some(),
+            "Prepared decoder candidates"
+        );
         let mut last_error = Error::Hardware("no decoder matches the selection");
         for (index, backend) in candidates.iter().enumerate() {
             #[cfg(feature = "tracing")]
@@ -193,11 +219,46 @@ impl SelectionOptions {
     }
 }
 
+#[cfg(any(feature = "tracing", test))]
+fn renderer_device_name(device: &wgpu::Device, adapter: Option<&wgpu::Adapter>) -> Option<String> {
+    if let Some(adapter) = adapter {
+        let name = adapter.get_info().name;
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(name) = crate::d3d12::adapter_name(device) {
+        return Some(name);
+    }
+    crate::vulkan::adapter_name(device)
+}
+
+#[cfg(any(feature = "tracing", test))]
+pub(crate) fn format_grouped_candidates(candidates: &[DecodeBackend]) -> String {
+    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+    for candidate in candidates {
+        let device = candidate.device_name.as_deref().unwrap_or("unknown");
+        let method = format!("{:?}", candidate.method);
+        if let Some((_, methods)) = groups.iter_mut().find(|(name, _)| *name == device) {
+            methods.push(method);
+        } else {
+            groups.push((device, vec![method]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(device, methods)| format!("{device}: [{}]", methods.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn candidates(
     caps: DecodeCapabilities,
     device: &wgpu::Device,
     _adapters: &[wgpu::Adapter],
     selection: SelectionOptions,
+    renderer_name: Option<&str>,
 ) -> Vec<DecodeBackend> {
     let mut result = Vec::new();
     // Shared Vulkan Video images require a VulkanDevice, which a plain
@@ -216,21 +277,27 @@ fn candidates(
     .into_iter()
     .filter(|&method| selection.allows(method))
     {
-        result.push(DecodeBackend::new(method, device, None));
+        result.push(DecodeBackend::new_with_device_name(
+            method,
+            device,
+            None,
+            renderer_name,
+        ));
         #[cfg(target_os = "linux")]
         if method == DecodeMethod::Readback(HardwareBackend::Vaapi) {
-            for node in _adapters
-                .iter()
-                .filter_map(crate::vaapi::adapter_render_node)
-            {
+            for adapter in _adapters {
+                let Some(node) = crate::vaapi::adapter_render_node(adapter) else {
+                    continue;
+                };
                 if result
                     .iter()
                     .any(|c| c.method == method && c.node.as_ref() == Some(&node))
                 {
                     continue;
                 }
-                let mut other = DecodeBackend::new(method, device, None);
-                other.set_node(node);
+                let adapter_name = adapter.get_info().name;
+                let mut other = DecodeBackend::new_with_device_name(method, device, None, None);
+                other.set_node(node, Some(&adapter_name));
                 result.push(other);
             }
         }
@@ -307,6 +374,22 @@ pub(super) fn enumerate_adapters_sync(options: SelectionOptions) -> Vec<wgpu::Ad
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_candidates_by_device_with_unknown_fallback() {
+        let mut d3d12_zero = DecodeBackend::explicit(DecodeMethod::ZeroCopy(HardwareBackend::D3d12));
+        d3d12_zero.device_name = Some("NVIDIA GeForce RTX 5060".to_owned());
+        let candidates = vec![
+            d3d12_zero,
+            DecodeBackend::explicit(DecodeMethod::Readback(HardwareBackend::D3d12)),
+            DecodeBackend::explicit(DecodeMethod::Readback(HardwareBackend::Cuda)),
+            DecodeBackend::explicit(DecodeMethod::Software),
+        ];
+        assert_eq!(
+            format_grouped_candidates(&candidates),
+            "NVIDIA GeForce RTX 5060: [ZeroCopy(D3d12)]; unknown: [Readback(D3d12), Readback(Cuda)]; CPU: [Software]"
+        );
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter and VIDEO_PLAYER_TEST_FILE"]

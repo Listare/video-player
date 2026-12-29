@@ -686,6 +686,13 @@ pub(crate) fn enumerate_physical_devices() -> Vec<PhysicalDeviceInfo> {
                 ]);
                 (low, high)
             });
+            if luid.is_some()
+                && devices
+                    .iter()
+                    .any(|existing: &PhysicalDeviceInfo| existing.luid == luid)
+            {
+                continue;
+            }
             devices.push(PhysicalDeviceInfo {
                 index: index as u32,
                 name,

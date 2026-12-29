@@ -55,11 +55,15 @@ pub(crate) fn enumerate_adapters() -> Vec<DxgiAdapter> {
         if name.is_empty() {
             continue;
         }
+        let luid = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
+        if adapters.iter().any(|existing: &DxgiAdapter| existing.luid == luid) {
+            continue;
+        }
         adapters.push(DxgiAdapter {
             index,
             name,
             vendor_id: desc.VendorId,
-            luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+            luid,
         });
     }
     adapters

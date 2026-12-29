@@ -118,6 +118,18 @@ pub(super) fn methods(
 ) -> Vec<DecodeMethod> {
     let mut methods = Vec::new();
     for backend in caps.backends() {
+        #[cfg(windows)]
+        if matches!(
+            backend,
+            HardwareBackend::Vaapi
+                | HardwareBackend::Vdpau
+                | HardwareBackend::Drm
+                | HardwareBackend::VideoToolbox
+                | HardwareBackend::MediaCodec
+                | HardwareBackend::OhCodec
+        ) {
+            continue;
+        }
         if import(backend) {
             methods.push(DecodeMethod::ZeroCopy(backend));
         }

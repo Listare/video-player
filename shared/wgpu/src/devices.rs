@@ -290,7 +290,7 @@ fn candidates(
     #[cfg(windows)]
     let (dxgi_adapters, renderer_luid) = {
         let renderer_luid = crate::d3d12::device_luid(device);
-        let mut adapters = crate::d3d12::enumerate_adapters();
+        let mut adapters = crate::d3d12::enumerate_adapters(renderer_luid);
         if let Some(luid) = renderer_luid {
             adapters.sort_by_key(|a| usize::from(a.luid != luid));
             vk_devices.sort_by_key(|d| usize::from(d.luid != Some(luid)));

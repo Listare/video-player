@@ -29,11 +29,11 @@ pub(crate) fn device_luid(device: &wgpu::Device) -> Option<(u32, i32)> {
     Some((luid.LowPart, luid.HighPart))
 }
 
-pub(crate) fn enumerate_adapters() -> Vec<DxgiAdapter> {
+pub(crate) fn enumerate_adapters(preferred_luid: Option<(u32, i32)>) -> Vec<DxgiAdapter> {
     let Ok(factory) = (unsafe { dxgi_api::CreateDXGIFactory1::<dxgi_api::IDXGIFactory1>() }) else {
         return Vec::new();
     };
-    let mut adapters = Vec::new();
+    let mut adapters: Vec<(DxgiAdapter, (u32, u32, u32, u32))> = Vec::new();
     for index in 0.. {
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
             break;
@@ -56,17 +56,27 @@ pub(crate) fn enumerate_adapters() -> Vec<DxgiAdapter> {
             continue;
         }
         let luid = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
-        if adapters.iter().any(|existing: &DxgiAdapter| existing.luid == luid) {
-            continue;
-        }
-        adapters.push(DxgiAdapter {
+        // Indirect Display Drivers (e.g. virtual displays) expose proxy DXGI adapters
+        // with distinct LUIDs that mirror the backing GPU's hardware IDs.
+        let hw_id = (desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision);
+        let entry = DxgiAdapter {
             index,
             name,
             vendor_id: desc.VendorId,
             luid,
-        });
+        };
+        if let Some((existing, _)) = adapters
+            .iter_mut()
+            .find(|(a, id)| a.luid == luid || *id == hw_id)
+        {
+            if preferred_luid == Some(luid) && preferred_luid != Some(existing.luid) {
+                *existing = entry;
+            }
+            continue;
+        }
+        adapters.push((entry, hw_id));
     }
-    adapters
+    adapters.into_iter().map(|(adapter, _)| adapter).collect()
 }
 
 #[cfg(any(feature = "tracing", test))]

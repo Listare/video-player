@@ -1,39 +1,32 @@
-//! iced-driven player. The UI is built with iced widgets and the video is
-//! displayed by the library's `video_player::iced::VideoWidget`.
-//!
-//! The compositor creates the iced renderer on the device selected for decoding.
+//! iced-driven player. The library's `VideoPlayer` owns playback, decoding
+//! ticks, repaint scheduling and the optional control overlay, while the
+//! bundled runner selects the decode device and shares it with iced.
 //!
 //! ```sh
-//! cargo run --features "iced tracing" --example iced_player -- video.mp4
+//! cargo run --features "iced-runner tracing" --example iced_player -- video.mp4
 //! ```
 
-#[path = "iced_player/compositor.rs"]
-mod compositor;
-mod support;
+#[path = "support/niri.rs"]
+mod niri;
 
-use backend::{
-    Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions, Player,
-    PlayerOptions,
-};
+use backend::{HardwareAcceleration, HardwareBackend, InputOptions, PlayerOptions};
 use clap::{
     Parser,
     builder::{PossibleValuesParser, TypedValueParser},
 };
 use iced::{
     Center, Element, Fill, Subscription, Task,
-    keyboard::{self, Key, key::Named},
-    widget::{button, column, container, row, slider, text},
+    widget::{button, column, container, text},
     window,
 };
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::PathBuf;
 use tracing::{info, warn};
-use video_player::iced::VideoWidget;
+use video_player::iced::{
+    Controls, DecoderCandidate, Error as PlayerError, Icon, InitialState, OpenedPlayer,
+    PlaybackStatusKind, PlayerAction, PlayerRequest, PlayerTheme, SelectionHooks, Strings,
+    VideoMessage, VideoPlayer, format_time, runner,
+};
 use video_player::wgpu27 as backend;
-
-const SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 fn parse_hw_backend(s: &str) -> Result<HardwareBackend, String> {
     Ok(match s {
@@ -61,6 +54,28 @@ fn parse_option(input: &str) -> Result<(String, String), String> {
         return Err("expected an option in NAME=VALUE form".into());
     }
     Ok((name.to_owned(), value.to_owned()))
+}
+
+struct LogSelection;
+
+impl SelectionHooks for LogSelection {
+    fn on_attempt_failed(&mut self, candidate: &DecoderCandidate<'_>, error: &PlayerError) {
+        warn!(
+            adapter = %candidate.info.name,
+            method = ?candidate.method,
+            %error,
+            "selection hook: decoder attempt failed"
+        );
+    }
+
+    fn on_selected(&mut self, candidate: &DecoderCandidate<'_>, opened: &OpenedPlayer) {
+        info!(
+            adapter = %candidate.info.name,
+            method = ?candidate.method,
+            path = ?opened.decode_path(),
+            "selection hook: decoder selected"
+        );
+    }
 }
 
 #[derive(Parser)]
@@ -103,7 +118,6 @@ fn main() -> iced::Result {
         .with_writer(std::io::stderr)
         .init();
     let args = Cli::parse();
-    let source = args.source;
     let media = InputOptions {
         options: args.ffmpeg_options,
         referer: args.referer,
@@ -124,316 +138,224 @@ fn main() -> iced::Result {
         audio: !args.mute,
         ..Default::default()
     };
-    let input = compositor::Input {
-        source: source.clone(),
-        media,
-        options,
-    };
-    compositor::run(input, || {
-        iced::application(
-            move || App::new(&source, options.audio),
-            App::update,
-            App::view,
-        )
-        .title(App::title)
-        .subscription(App::subscription)
-        .theme(|_: &App| iced::Theme::Dark)
-        .window(window::Settings {
-            size: iced::Size::new(1100.0, 660.0),
-            ..Default::default()
-        })
-        .run()
+    let request = PlayerRequest::new(args.source)
+        .media(media)
+        .options(options);
+    runner::run_with_hooks(request, LogSelection, || {
+        iced::daemon(App::boot, App::update, App::view)
+            .title(App::title)
+            .subscription(App::subscription)
+            .theme(|_: &App, _| iced::Theme::Dark)
+            .run()
     })
 }
 
 struct App {
-    video: VideoWidget,
-    player: Option<Player>,
+    video: Option<VideoPlayer>,
     error: Option<String>,
-    done: bool,
     frames: u64,
-    filename: String,
-    audio_enabled: bool,
+    main_window: Option<window::Id>,
+    pip_window: Option<window::Id>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
-    Tick,
-    Key(keyboard::Event),
-    TogglePlay,
-    Restart,
-    SeekTo(f32),
-    SetVolume(f32),
-    Slower,
-    Faster,
-    ResetSpeed,
+    Poll,
+    Video(VideoMessage),
     Quit,
+    Noop,
+    PipOpened,
+    ClosePip,
+    WindowCloseRequested(window::Id),
 }
 
 impl App {
-    fn new(source: &Path, audio_enabled: bool) -> Self {
-        let filename = if source.to_str().is_some_and(|text| text.contains("://")) {
-            "Network video".into()
-        } else {
-            source
-                .file_name()
-                .unwrap_or(source.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        };
-        Self {
-            video: VideoWidget::default(),
-            player: None,
-            error: None,
-            done: false,
-            frames: 0,
-            filename,
-            audio_enabled,
-        }
+    fn boot() -> (Self, Task<Message>) {
+        let (id, open) = window::open(window::Settings {
+            size: iced::Size::new(1100.0, 660.0),
+            ..Default::default()
+        });
+        (
+            Self {
+                video: None,
+                error: None,
+                frames: 0,
+                main_window: Some(id),
+                pip_window: None,
+            },
+            open.map(|_| Message::Noop),
+        )
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Tick => self.tick(),
-            Message::Key(event) => {
-                if let keyboard::Event::KeyPressed {
-                    key,
-                    modifiers,
-                    repeat,
-                    ..
-                } = event
-                {
-                    if key == Key::Named(Named::Escape) {
-                        return iced::exit();
+            Message::Poll => self.poll(),
+            Message::Video(message) => {
+                let fullscreen = matches!(
+                    message,
+                    VideoMessage::ToggleFullscreen
+                        | VideoMessage::Action(PlayerAction::ToggleFullscreen)
+                );
+                let mini_toggle = matches!(
+                    message,
+                    VideoMessage::Action(PlayerAction::TogglePictureInPicture)
+                );
+                let custom_refresh =
+                    matches!(message, VideoMessage::Action(PlayerAction::Custom(1)));
+                if let Some(video) = &mut self.video {
+                    if let Err(error) = video.update(message) {
+                        warn!("Playback failed: {error}");
                     }
-                    if let Err(error) = self.control(key, repeat, modifiers.shift()) {
-                        warn!("Playback control failed: {error}");
+                    if custom_refresh && let Err(error) = video.refresh_source() {
+                        warn!("Refresh source failed: {error}");
+                    }
+                    for event in video.take_events() {
+                        info!(?event, "Playback event");
+                    }
+                    if let Some(info) = video.info() {
+                        self.frames = info.delivered_video_frames;
                     }
                 }
-            }
-            Message::TogglePlay => {
-                if let Err(error) = self.toggle_play() {
-                    warn!("Playback control failed: {error}");
+                if fullscreen {
+                    return window::latest().then(|window| match window {
+                        Some(id) => video_player::iced::toggle_fullscreen(id),
+                        None => Task::none(),
+                    });
                 }
-            }
-            Message::Restart => {
-                if let Err(error) = self.seek(Duration::ZERO) {
-                    warn!("Seek failed: {error}");
-                }
-            }
-            Message::SeekTo(seconds) => {
-                if let Err(error) = self.seek(Duration::from_secs_f32(seconds)) {
-                    warn!("Seek failed: {error}");
-                }
-            }
-            Message::SetVolume(volume) => {
-                if let Err(error) = self.player_mut(|player| player.set_volume(volume)) {
-                    warn!("Volume change failed: {error}");
-                }
-            }
-            Message::Slower => {
-                if let Err(error) = self.change_speed(false) {
-                    warn!("Speed change failed: {error}");
-                }
-            }
-            Message::Faster => {
-                if let Err(error) = self.change_speed(true) {
-                    warn!("Speed change failed: {error}");
-                }
-            }
-            Message::ResetSpeed => {
-                if let Err(error) = self.player_mut(|player| player.set_speed(1.0)) {
-                    warn!("Speed change failed: {error}");
+                if mini_toggle {
+                    return self.toggle_pip();
                 }
             }
             Message::Quit => return iced::exit(),
+            Message::Noop => {}
+            Message::PipOpened => {
+                if niri::is_niri() {
+                    niri::compact_async(true, 480.0, 270.0, Some("PiP"));
+                }
+            }
+            Message::ClosePip => {
+                if let Some(id) = self.pip_window.take() {
+                    return window::close::<Message>(id);
+                }
+            }
+            Message::WindowCloseRequested(id) => {
+                if Some(id) == self.pip_window {
+                    self.pip_window = None;
+                    warn!(%id, "Picture-in-picture window closed");
+                } else if Some(id) == self.main_window {
+                    return iced::exit();
+                }
+            }
         }
         Task::none()
     }
 
-    fn tick(&mut self) {
-        if let Some(prepared) = compositor::take_player() {
-            self.video = VideoWidget::default();
-            match prepared {
-                Ok(mut player) => {
-                    self.error = None;
-                    self.done = false;
-                    self.frames = 0;
-                    player.play();
-                    self.player = Some(player);
-                }
-                Err(error) => {
-                    self.player = None;
-                    self.error = Some(error);
-                }
-            }
+    fn toggle_pip(&mut self) -> Task<Message> {
+        if let Some(id) = self.pip_window.take() {
+            return window::close::<Message>(id);
         }
-        if self.error.is_some() {
+        let settings = window::Settings {
+            size: iced::Size::new(480.0, 270.0),
+            decorations: false,
+            level: iced::window::Level::AlwaysOnTop,
+            position: iced::window::Position::SpecificWith(|window, monitor| {
+                iced::Point::new(
+                    (monitor.width - window.width - 24.0).max(0.0),
+                    (monitor.height - window.height - 24.0).max(0.0),
+                )
+            }),
+            ..Default::default()
+        };
+        let (id, open) = window::open(settings);
+        self.pip_window = Some(id);
+        open.map(|_| Message::PipOpened)
+    }
+
+    fn poll(&mut self) {
+        if self.video.is_some() || self.error.is_some() {
             return;
         }
-        let Some(player) = &mut self.player else {
+        let Some(prepared) = runner::take_player() else {
             return;
         };
-
-        if let Err(error) = self.video.update(player) {
-            self.error = Some(error.to_string());
-            player.pause();
-            return;
-        }
-        if player.is_finished() {
-            self.done = true;
-            player.pause();
-        }
-        let info = player.playback_info();
-        if info.delivered_video_frames != self.frames {
-            self.frames = info.delivered_video_frames;
-            if (self.frames == 1 || self.frames.is_multiple_of(60))
-                && let Some(frame) = info.last_decoded_frame
+        match prepared {
+            Ok(player) => match VideoPlayer::builder()
+                .player(player)
+                .retry_source(runner::request().expect("runner request"))
+                .initial_state(InitialState::playing())
+                .controls(
+                    Controls::default()
+                        .with_status(true)
+                        .with_fullscreen(true)
+                        .with_picture_in_picture(true)
+                        .with_stats(true),
+                )
+                .theme(PlayerTheme::Dark)
+                .strings(Strings::chinese())
+                .custom_action(Icon::Settings, "重载源", PlayerAction::Custom(1))
+                .stats_provider(|state, _info, _video| vec![format!("hook fps {:.1}", state.fps)])
+                .build()
             {
-                info!(
-                    "{:?} {}×{} {:?}",
-                    frame.position, frame.width, frame.height, frame.path
-                );
-            }
+                Ok(video) => self.video = Some(video),
+                Err(error) => self.error = Some(error.to_string()),
+            },
+            Err(error) => self.error = Some(error),
         }
-    }
-
-    fn control(&mut self, key: Key, repeat: bool, shift: bool) -> Result<(), PlayerError> {
-        let step = Duration::from_secs(if shift { 30 } else { 5 });
-        match key.as_ref() {
-            Key::Named(Named::Space) if !repeat => self.toggle_play()?,
-            Key::Named(Named::ArrowLeft) => {
-                let position = self.player()?.position().saturating_sub(step);
-                self.seek(position)?;
-            }
-            Key::Named(Named::ArrowRight) => {
-                let position = self.player()?.position().saturating_add(step);
-                self.seek(position)?;
-            }
-            Key::Named(Named::Home) => self.seek(Duration::ZERO)?,
-            Key::Named(Named::ArrowUp) => {
-                let volume = (self.player()?.volume() + 0.05).min(1.0);
-                self.player_mut(|player| player.set_volume(volume))?;
-            }
-            Key::Named(Named::ArrowDown) => {
-                let volume = (self.player()?.volume() - 0.05).max(0.0);
-                self.player_mut(|player| player.set_volume(volume))?;
-            }
-            Key::Character("[") => self.change_speed(false)?,
-            Key::Character("]") => self.change_speed(true)?,
-            Key::Character("0") => self.player_mut(|player| player.set_speed(1.0))?,
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn player(&self) -> Result<&Player, PlayerError> {
-        self.player
-            .as_ref()
-            .ok_or(PlayerError::Configuration("the player is not open yet"))
-    }
-
-    fn player_mut(
-        &mut self,
-        f: impl FnOnce(&mut Player) -> Result<(), PlayerError>,
-    ) -> Result<(), PlayerError> {
-        f(self
-            .player
-            .as_mut()
-            .ok_or(PlayerError::Configuration("the player is not open yet"))?)
-    }
-
-    fn toggle_play(&mut self) -> Result<(), PlayerError> {
-        if self.done {
-            self.seek(Duration::ZERO)?;
-            self.player_mut(|player| {
-                player.play();
-                Ok(())
-            })?;
-        } else {
-            self.player_mut(|player| {
-                if player.is_playing() {
-                    player.pause();
-                } else {
-                    player.play();
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-
-    fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
-        self.player_mut(|player| player.seek(position))?;
-        self.done = false;
-        Ok(())
-    }
-
-    fn change_speed(&mut self, faster: bool) -> Result<(), PlayerError> {
-        let speed = self.player()?.speed();
-        let next = if faster {
-            SPEEDS.into_iter().find(|&rate| rate > speed)
-        } else {
-            SPEEDS.into_iter().rev().find(|&rate| rate < speed)
-        };
-        if let Some(next) = next {
-            self.player_mut(|player| player.set_speed(next))?;
-        }
-        Ok(())
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let keys = keyboard::listen().map(Message::Key);
-        let frames = if self.error.is_none()
-            && (self.player.is_none()
-                || self
-                    .player
-                    .as_ref()
-                    .is_some_and(|player| player.is_playing() || player.is_seeking()))
-        {
-            window::frames().map(|_| Message::Tick)
-        } else {
+        let close = window::close_requests().map(Message::WindowCloseRequested);
+        let base = if let Some(video) = &self.video {
+            video.subscription().map(Message::Video)
+        } else if self.error.is_some() {
             Subscription::none()
+        } else {
+            window::frames().map(|_| Message::Poll)
         };
-        Subscription::batch([keys, frames])
+        Subscription::batch([base, close])
     }
 
-    fn title(&self) -> String {
-        let player = self.player.as_ref();
-        let position = player.map_or(Duration::ZERO, Player::position);
-        let duration = player.and_then(Player::duration);
-        let position = duration.map_or(position, |end| position.min(end));
-        let status = if self.error.is_some() {
-            "Failed"
-        } else if self.done {
-            "Ended"
-        } else if player.is_some_and(Player::is_seeking) {
-            "Seeking"
-        } else if player.is_some_and(Player::is_playing) {
-            "Playing"
-        } else {
-            "Paused"
+    fn title(&self, window: window::Id) -> String {
+        if Some(window) == self.pip_window {
+            return "video-player — PiP".into();
+        }
+        let Some(video) = &self.video else {
+            return "video-player — iced".into();
         };
-        let speed = player.map_or(1.0, Player::speed);
-        let volume = if !self.audio_enabled {
-            "Muted".to_owned()
+        let Some(state) = video.state() else {
+            return "video-player — iced".into();
+        };
+        let strings = video.strings();
+        let status = match state.status {
+            PlaybackStatusKind::Paused => &strings.status_paused,
+            PlaybackStatusKind::Buffering => &strings.status_buffering,
+            PlaybackStatusKind::Playing => &strings.status_playing,
+            PlaybackStatusKind::Seeking => &strings.status_seeking,
+            PlaybackStatusKind::Finished => &strings.status_finished,
+            PlaybackStatusKind::Failed => &strings.status_failed,
+        };
+        let position = state
+            .duration
+            .map_or(state.position, |end| state.position.min(end));
+        let total = state.duration.map_or_else(|| "--:--".into(), format_time);
+        let volume = if state.muted {
+            "Vol 0%".to_owned()
         } else {
-            format!("Vol {:.0}%", player.map_or(1.0, Player::volume) * 100.0)
+            format!("Vol {:.0}%", state.volume * 100.0)
         };
         format!(
-            "{} — {status} · {} / {} · {volume} · {speed}×",
-            self.filename,
+            "video-player — iced — {status} · {} / {total} · {volume} · {}×",
             format_time(position),
-            duration.map_or_else(|| "--:--:--".to_owned(), format_time)
+            state.speed
         )
     }
 
-    fn view(&self) -> Element<'_, Message, iced::Theme, compositor::Renderer> {
+    fn view(&self, window: window::Id) -> Element<'_, Message, iced::Theme, runner::Renderer> {
         if let Some(error) = &self.error {
             return container(
                 column![
                     text("Unable to start playback").size(22),
-                    text(error).size(14),
+                    text(error.clone()).size(14),
                     button("Quit").on_press(Message::Quit),
                 ]
                 .spacing(10)
@@ -443,70 +365,39 @@ impl App {
             .padding(30)
             .into();
         }
-
-        let player = self.player.as_ref();
-        let duration = player
-            .and_then(Player::duration)
-            .map_or(1.0, |d| d.as_secs_f32().max(f32::EPSILON));
-        let position = player
-            .map_or(Duration::ZERO, Player::position)
-            .as_secs_f32()
-            .min(duration);
-        let play = if self.done {
-            "⟲ Restart"
-        } else if player.is_some_and(Player::is_playing) {
-            "⏸ Pause"
-        } else {
-            "▶ Play"
-        };
-        let speed = player.map_or(1.0, Player::speed);
-        let volume = player.map_or(1.0, Player::volume);
-        let status = if self.done {
-            "Ended"
-        } else if player.is_some_and(Player::is_seeking) {
-            "Seeking"
-        } else if player.is_some_and(Player::is_playing) {
-            "Playing"
-        } else if player.is_some() {
-            "Paused"
-        } else {
-            "Opening"
-        };
-
-        let controls = row![
-            button(text(play)).on_press(Message::TogglePlay),
-            button(text("⏮")).on_press(Message::Restart),
-            slider(0.0..=duration, position, Message::SeekTo).width(Fill),
-            text(format!(
-                "{} / {}",
-                format_time(Duration::from_secs_f32(position)),
-                format_time(Duration::from_secs_f32(duration))
-            )),
-            button(text("−")).on_press(Message::Slower),
-            text(format!("{speed}×")),
-            button(text("+")).on_press(Message::Faster),
-            button(text("1×")).on_press(Message::ResetSpeed),
-            {
-                let audio: Element<'_, Message, iced::Theme, compositor::Renderer> =
-                    if self.audio_enabled {
-                        slider(0.0..=1.0, volume, Message::SetVolume)
-                            .width(120)
-                            .into()
-                    } else {
-                        text("Muted").into()
-                    };
-                audio
-            },
-            text(status.to_string()),
-            button(text("Quit")).on_press(Message::Quit),
-        ]
-        .spacing(8)
-        .align_y(Center)
-        .padding(10);
-
-        let video: Element<'_, Message, iced::Theme, compositor::Renderer> =
-            self.video.view(Fill, Fill).into();
-        column![video, container(controls).width(Fill)].into()
+        if self.pip_window.is_some() {
+            if Some(window) == self.pip_window {
+                if let Some(video) = &self.video {
+                    return container(video.view(Fill, Fill).map(Message::Video))
+                        .width(Fill)
+                        .height(Fill)
+                        .into();
+                }
+                return container(text("Opening picture-in-picture…").size(16))
+                    .center(Fill)
+                    .into();
+            }
+            return container(
+                column![
+                    text("视频正在画中画小窗播放").size(20),
+                    button("返回主窗口").on_press(Message::ClosePip),
+                ]
+                .spacing(12)
+                .align_x(Center),
+            )
+            .center(Fill)
+            .padding(30)
+            .into();
+        }
+        if let Some(video) = &self.video {
+            return container(video.view(Fill, Fill).map(Message::Video))
+                .width(Fill)
+                .height(Fill)
+                .into();
+        }
+        container(text("Opening video…").size(18))
+            .center(Fill)
+            .into()
     }
 }
 
@@ -516,14 +407,4 @@ impl Drop for App {
             info!("Presented {} frames", self.frames);
         }
     }
-}
-
-fn format_time(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
 }

@@ -166,6 +166,7 @@ impl Decoder {
         Ok(())
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<FrameEvent, Error> {
         let mut info = crate::FrameInfo::default();
         Ok(

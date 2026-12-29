@@ -23,10 +23,14 @@ wgpu27 = ["wgpu-27"]
 wgpu30 = ["wgpu-30"]
 egui = ["dep:video-player-egui", "wgpu-30"]
 iced = ["dep:video-player-iced", "wgpu-27"]
+egui-runner = ["egui", "video-player-egui/runner"]
+iced-runner = ["iced", "video-player-iced/runner"]
 tracing = [
     "video-player-core?/tracing",
     "video-player-wgpu-27?/tracing",
     "video-player-wgpu-30?/tracing",
+    "video-player-egui?/tracing",
+    "video-player-iced?/tracing",
 ]
 
 [dependencies]
@@ -40,10 +44,11 @@ video-player-iced = { path = "crates/video-player-iced", optional = true }
 clap = { version = "4.6.10", features = ["derive"] }
 egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
-egui-winit = "0.38.1"
+egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
 tracing = "0.1"
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "x11", "wayland", "thread-pool"] }
 iced_widget = { version = "0.14.2", features = ["wgpu"] }
+serde_json = "1"
 tracing-subscriber = "0.3.23"
 winit = "0.30"
 
@@ -57,4 +62,44 @@ required-features = ["egui", "tracing"]
 
 [[example]]
 name = "iced_player"
-required-features = ["iced", "tracing"]
+required-features = ["iced-runner", "tracing"]
+
+[[example]]
+name = "minimal_egui"
+required-features = ["egui-runner"]
+
+[[example]]
+name = "minimal_iced"
+required-features = ["iced-runner"]
+
+[[example]]
+name = "custom_controls_egui"
+required-features = ["egui-runner"]
+
+[[example]]
+name = "custom_controls_iced"
+required-features = ["iced-runner"]
+
+[[example]]
+name = "customized_egui"
+required-features = ["egui-runner"]
+
+[[example]]
+name = "customized_iced"
+required-features = ["iced-runner"]
+
+[[example]]
+name = "switch_source_egui"
+required-features = ["egui-runner"]
+
+[[example]]
+name = "switch_source_iced"
+required-features = ["iced-runner"]
+
+[[example]]
+name = "refresh_source_iced"
+required-features = ["iced-runner"]
+
+[[example]]
+name = "refresh_source_egui"
+required-features = ["egui-runner"]

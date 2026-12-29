@@ -1,14 +1,15 @@
-//! egui-driven player. The UI is built with egui widgets and the video is
-//! displayed by the library's `video_player::egui::VideoWidget`.
+//! egui-driven player. The library's `VideoPlayer` owns playback, decoding
+//! ticks, repaint scheduling and the optional control overlay.
 //!
 //! ```sh
 //! cargo run --features "egui tracing" --example egui_player -- video.mp4
 //! ```
 
-mod support;
+#[path = "support/niri.rs"]
+mod niri;
 
 use backend::{
-    Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions, MediaInput, Player,
+    Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions, MediaInput,
     PlayerOptions, wgpu,
 };
 use clap::{
@@ -20,24 +21,29 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Wake, Waker},
     thread,
     time::{Duration, Instant},
 };
 use tracing::{info, warn};
-use video_player::egui::VideoWidget;
+use video_player::egui::{
+    Controls, DecoderCandidate, InitialState, PlaybackEvent, PlaybackStatusKind, PlayerAction,
+    PlayerRequest, PlayerTheme, SelectionHooks, Strings, VideoPlayer, format_time,
+};
 use video_player::wgpu30 as backend;
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition},
     event::{ElementState, KeyEvent, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{Key, ModifiersState, NamedKey},
-    window::{Window, WindowId},
+    keyboard::{Key, NamedKey},
+    raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle},
+    window::{Window, WindowId, WindowLevel},
 };
-
-const SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 fn parse_hw_backend(s: &str) -> Result<HardwareBackend, String> {
     Ok(match s {
@@ -65,6 +71,28 @@ fn parse_option(input: &str) -> Result<(String, String), String> {
         return Err("expected an option in NAME=VALUE form".into());
     }
     Ok((name.to_owned(), value.to_owned()))
+}
+
+struct LogSelection;
+
+impl SelectionHooks for LogSelection {
+    fn on_attempt_failed(&mut self, candidate: &DecoderCandidate<'_>, error: &PlayerError) {
+        warn!(
+            adapter = %candidate.info.name,
+            method = ?candidate.method,
+            %error,
+            "selection hook: decoder attempt failed"
+        );
+    }
+
+    fn on_selected(&mut self, candidate: &DecoderCandidate<'_>, opened: &backend::OpenedPlayer) {
+        info!(
+            adapter = %candidate.info.name,
+            method = ?candidate.method,
+            path = ?opened.decode_path(),
+            "selection hook: decoder selected"
+        );
+    }
 }
 
 #[derive(Parser)]
@@ -162,38 +190,34 @@ struct App {
 
 impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // egui's Wayland clipboard borrows winit's display connection.
-        // Join its worker before winit tears down the event loop.
         self.frames = self.state.take().map(|state| state.frames);
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if !matches!(cause, StartCause::ResumeTimeReached { .. }) {
             return;
         }
         let Some(state) = &mut self.state else {
             return;
         };
-        if state
-            .next_repaint
-            .is_some_and(|deadline| deadline <= Instant::now())
-        {
-            state.next_repaint = None;
-            state.window.request_redraw();
-        }
-        if state.needs_tick()
-            && let Err(error) = state.tick()
-        {
-            self.error = Some(error);
-            event_loop.exit();
+        let now = Instant::now();
+        for view in std::iter::once(&mut state.main_view).chain(state.pip_view.as_mut()) {
+            if view.next_repaint.is_some_and(|deadline| deadline <= now) {
+                view.next_repaint = None;
+                view.window.request_redraw();
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let now = Instant::now();
         let deadline = self.state.as_ref().and_then(|state| {
-            let tick = state.needs_tick().then_some(now + Duration::from_millis(4));
-            [tick, state.next_repaint].into_iter().flatten().min()
+            let main = state.main_view.next_repaint;
+            let pip = state.pip_view.as_ref().and_then(|view| view.next_repaint);
+            match (main, pip) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
         });
         event_loop.set_control_flow(match deadline {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
@@ -208,7 +232,7 @@ impl ApplicationHandler for App {
         match start(&self.source, &self.media, self.options, event_loop) {
             Ok(mut state) => {
                 state.refresh_title();
-                state.window.request_redraw();
+                state.main_view.window.request_redraw();
                 self.state = Some(state);
             }
             Err(error) => {
@@ -221,97 +245,140 @@ impl ApplicationHandler for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        let is_main = state.main_view.window.id() == window_id;
+        let is_pip = state
+            .pip_view
+            .as_ref()
+            .is_some_and(|view| view.window.id() == window_id);
+        if !is_main && !is_pip {
+            return;
+        }
+        let mut error = None;
         match &event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                state.resize(size.width, size.height);
-                state.window.request_redraw();
-            }
-            WindowEvent::ModifiersChanged(modifiers) => {
-                state.modifiers = modifiers.state();
-                let response = state.egui_state.on_window_event(&state.window, &event);
-                if response.repaint {
-                    state.window.request_redraw();
+            WindowEvent::CloseRequested => {
+                if is_main {
+                    event_loop.exit();
+                } else {
+                    state.close_pip();
                 }
+            }
+            WindowEvent::Resized(size) => {
+                state.resize(window_id, size.width, size.height);
+                state.request_redraw(window_id);
             }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
-                        logical_key,
+                        logical_key: Key::Named(NamedKey::Escape),
                         state: ElementState::Pressed,
-                        repeat,
                         ..
                     },
                 ..
-            } => {
-                if *logical_key == Key::Named(NamedKey::Escape) {
-                    event_loop.exit();
-                } else if is_shortcut(logical_key) {
-                    // Keep playback shortcuts from also activating focused egui widgets.
-                    if let Err(error) = state.control(logical_key.clone(), *repeat) {
-                        warn!("Playback control failed: {error}");
-                    }
-                    state.window.request_redraw();
-                } else {
-                    let response = state.egui_state.on_window_event(&state.window, &event);
-                    if response.repaint {
-                        state.window.request_redraw();
+            } => event_loop.exit(),
+            WindowEvent::RedrawRequested => match state.redraw(window_id) {
+                Ok(()) => {
+                    if state.take_pip_request()
+                        && let Err(cause) = state.toggle_pip(event_loop)
+                    {
+                        error = Some(cause);
                     }
                 }
-            }
-            WindowEvent::RedrawRequested => {
-                if let Err(error) = state.redraw() {
-                    self.error = Some(error);
-                    event_loop.exit();
-                }
-            }
+                Err(cause) => error = Some(cause),
+            },
             _ => {
-                let response = state.egui_state.on_window_event(&state.window, &event);
-                if response.repaint {
-                    state.window.request_redraw();
+                if let Some(repaint) = state.on_window_event(window_id, &event)
+                    && repaint
+                {
+                    state.request_redraw(window_id);
                 }
             }
+        }
+        if let Some(error) = error {
+            self.error = Some(error);
+            event_loop.exit();
         }
     }
 }
 
-fn is_shortcut(key: &Key) -> bool {
-    matches!(
-        key.as_ref(),
-        Key::Named(NamedKey::Space)
-            | Key::Named(NamedKey::ArrowLeft)
-            | Key::Named(NamedKey::ArrowRight)
-            | Key::Named(NamedKey::ArrowUp)
-            | Key::Named(NamedKey::ArrowDown)
-            | Key::Named(NamedKey::Home)
-            | Key::Character("[")
-            | Key::Character("]")
-            | Key::Character("0")
-    )
+struct WindowView {
+    window: Arc<Window>,
+    // The surface keeps the window handle alive, so it can outlive `window`.
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    renderer: egui_wgpu::Renderer,
+    viewport_info: egui::ViewportInfo,
+    next_repaint: Option<Instant>,
 }
 
 struct State {
-    egui_state: egui_winit::State,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    video: VideoPlayer,
+    main_view: WindowView,
+    pip_view: Option<WindowView>,
+    pip_request: Arc<AtomicBool>,
+    frames: u64,
+    filename: String,
+    audio_enabled: bool,
+    title_second: u64,
+    last_title: String,
+}
+
+/// `egui_winit::State::new` only uses the display handle to initialize the
+/// smithay clipboard (a separate Wayland connection that also binds a pointer).
+/// Additional windows should not create extra clipboard connections: they can
+/// join after the pointer already entered another window of this client, and
+/// the compositor does not send an initial enter to the new pointer, producing
+/// "pointer event without an entered surface" warnings on every motion.
+struct LocalClipboardDisplay;
+
+impl HasDisplayHandle for LocalClipboardDisplay {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        Err(HandleError::Unavailable)
+    }
+}
+
+fn create_window_view(
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    player: Player,
-    video: VideoWidget,
-    egui_ctx: egui::Context,
-    renderer: egui_wgpu::Renderer,
-    modifiers: ModifiersState,
-    title_second: u64,
-    filename: String,
-    audio_enabled: bool,
-    done: bool,
-    frames: u64,
-    next_repaint: Option<Instant>,
+    device: &wgpu::Device,
+) -> Result<WindowView, Box<dyn Error>> {
+    let egui_ctx = egui::Context::default();
+    video_player::egui::install_cjk_font_provider(&egui_ctx);
+    egui_ctx.set_visuals(egui::Visuals::dark());
+    let egui_state = egui_winit::State::new(
+        egui_ctx.clone(),
+        egui::ViewportId::ROOT,
+        &LocalClipboardDisplay,
+        Some(window.scale_factor() as f32),
+        window.theme(),
+        None,
+    );
+    let mut viewport_info = egui::ViewportInfo::default();
+    egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, window.as_ref(), true);
+    let renderer =
+        egui_wgpu::Renderer::new(device, config.format, egui_wgpu::RendererOptions::default());
+    Ok(WindowView {
+        window,
+        surface,
+        config,
+        egui_ctx,
+        egui_state,
+        renderer,
+        viewport_info,
+        next_repaint: None,
+    })
 }
 
 fn start(
@@ -328,85 +395,268 @@ fn start(
         )?,
     );
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = support::backends(options);
-    let backends = descriptor.backends;
+    descriptor.backends = backend::playback_backends(options);
     let instance = wgpu::Instance::new(descriptor);
     let surface = instance.create_surface(window.clone())?;
-    let adapters = block_on(support::surface_adapters(
-        &instance, &surface, backends, options,
-    ))?;
+    let adapters = block_on(backend::surface_adapters(&instance, &surface, options))?;
     let input = MediaInput::open_with_options(source, media)?;
     info!(video = ?input.video(), "Probed video stream");
-    let (mut player, adapter) = block_on(support::select_player(
+    let mut selection_hooks = LogSelection;
+    let opened = block_on(backend::select_player_with_hooks(
         input,
         &adapters,
         &wgpu::DeviceDescriptor::default(),
         options,
+        &mut selection_hooks,
     ))?;
+    let adapter = opened.adapter().clone();
+    let player = opened.into_player();
+    let device = player.device().clone();
+    let queue = player.queue().clone();
     let size = window.inner_size();
     let config = surface
-        .get_default_config(adapter, size.width.max(1), size.height.max(1))
+        .get_default_config(&adapter, size.width.max(1), size.height.max(1))
         .ok_or("the GPU cannot present to this window")?;
-    surface.configure(player.device(), &config);
+    surface.configure(&device, &config);
+    let main_view = create_window_view(window, surface, config, &device)?;
 
-    let egui_ctx = egui::Context::default();
-    egui_ctx.set_visuals(egui::Visuals::dark());
-    let egui_state = egui_winit::State::new(
-        egui_ctx.clone(),
-        egui::ViewportId::ROOT,
-        window.as_ref(),
-        Some(window.scale_factor() as f32),
-        window.theme(),
-        None,
-    );
-    let renderer = egui_wgpu::Renderer::new(
-        player.device(),
-        config.format,
-        egui_wgpu::RendererOptions::default(),
-    );
+    let pip_request = Arc::new(AtomicBool::new(false));
+    let pip_flag = pip_request.clone();
+    let video = VideoPlayer::builder()
+        .player(player)
+        .retry_source(
+            PlayerRequest::new(source)
+                .media(media.clone())
+                .options(options),
+        )
+        .initial_state(InitialState::playing())
+        .controls(
+            Controls::default()
+                .with_status(true)
+                .with_fullscreen(true)
+                .with_picture_in_picture(true)
+                .with_stats(true),
+        )
+        .theme(PlayerTheme::Dark)
+        .strings(Strings::chinese())
+        .extra_controls_with_state(|ui, state, player| {
+            ui.label(format!("{:.0} fps", state.fps));
+            if ui.button("+10s").clicked() {
+                let target = player.position().saturating_add(Duration::from_secs(10));
+                let _ = player.seek(target);
+            }
+        })
+        .on_action(move |_ctx, action| match action {
+            PlayerAction::TogglePictureInPicture => {
+                pip_flag.store(true, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        })
+        .stats_provider(|state, _info, _video| vec![format!("hook fps {:.1}", state.fps)])
+        .on_event(|event| match event {
+            PlaybackEvent::Finished => info!("hook event: playback finished"),
+            PlaybackEvent::Failed(error) => info!(?error, "hook event: playback failed"),
+            PlaybackEvent::RetryRequested => info!("hook event: retry requested"),
+            PlaybackEvent::SourceRefreshFailed(error) => {
+                info!(?error, "hook event: source refresh failed");
+            }
+            _ => {}
+        })
+        .error_ui(|ui, error, ctx| {
+            ui.label(egui::RichText::new("播放出错").size(18.0));
+            ui.label(error.to_string());
+            let _ = ctx.retry_button(ui);
+            true
+        })
+        .build()?;
 
-    player.play();
+    let filename = if source.to_str().is_some_and(|text| text.contains("://")) {
+        "Network video".into()
+    } else {
+        source
+            .file_name()
+            .unwrap_or(source.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    };
+
     Ok(State {
-        window,
-        surface,
-        config,
-        player,
-        video: VideoWidget::default(),
-        egui_ctx,
-        egui_state,
-        renderer,
-        modifiers: ModifiersState::empty(),
-        title_second: 0,
-        filename: if source.to_str().is_some_and(|text| text.contains("://")) {
-            "Network video".into()
-        } else {
-            source
-                .file_name()
-                .unwrap_or(source.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        },
-        audio_enabled: options.audio,
-        done: false,
+        instance,
+        adapter,
+        device,
+        queue,
+        video,
+        main_view,
+        pip_view: None,
+        pip_request,
         frames: 0,
-        next_repaint: None,
+        filename,
+        audio_enabled: options.audio,
+        title_second: 0,
+        last_title: String::new(),
     })
 }
 
 impl State {
-    fn needs_tick(&self) -> bool {
-        self.player.is_seeking() || (self.player.is_playing() && !self.done)
+    fn view_mut(&mut self, window_id: WindowId) -> Option<&mut WindowView> {
+        if self.main_view.window.id() == window_id {
+            return Some(&mut self.main_view);
+        }
+        self.pip_view
+            .as_mut()
+            .filter(|view| view.window.id() == window_id)
     }
 
-    fn tick(&mut self) -> Result<(), Box<dyn Error>> {
-        let was_seeking = self.player.is_seeking();
-        self.video.update(&mut self.player, &mut self.renderer)?;
-        if self.player.is_finished() {
-            self.done = true;
-            self.player.pause();
+    fn request_redraw(&self, window_id: WindowId) {
+        if self.main_view.window.id() == window_id {
+            self.main_view.window.request_redraw();
+        } else if let Some(view) = &self.pip_view
+            && view.window.id() == window_id
+        {
+            view.window.request_redraw();
         }
-        let info = self.player.playback_info();
-        if info.delivered_video_frames != self.frames {
+    }
+
+    fn on_window_event(&mut self, window_id: WindowId, event: &WindowEvent) -> Option<bool> {
+        let view = self.view_mut(window_id)?;
+        Some(view.egui_state.on_window_event(&view.window, event).repaint)
+    }
+
+    fn resize(&mut self, window_id: WindowId, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let device = self.device.clone();
+        if let Some(view) = self.view_mut(window_id) {
+            view.config.width = width;
+            view.config.height = height;
+            view.surface.configure(&device, &view.config);
+        }
+    }
+
+    fn take_pip_request(&mut self) -> bool {
+        self.pip_request.swap(false, Ordering::Relaxed)
+    }
+
+    fn close_pip(&mut self) {
+        if let Some(mut pip) = self.pip_view.take() {
+            self.video
+                .move_to_renderer(&mut pip.renderer, &mut self.main_view.renderer);
+            drop(pip);
+            self.main_view.window.request_redraw();
+        }
+    }
+
+    fn toggle_pip(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
+        if self.pip_view.is_some() {
+            self.close_pip();
+            return Ok(());
+        }
+        let width = 480.0_f64;
+        let height = 270.0_f64;
+        let mut attributes = Window::default_attributes()
+            .with_title("video-player — PiP")
+            .with_inner_size(LogicalSize::new(width, height))
+            .with_decorations(false)
+            .with_window_level(WindowLevel::AlwaysOnTop);
+        if let Some(monitor) = self.main_view.window.current_monitor() {
+            let scale = self.main_view.window.scale_factor();
+            let width_px = (width * scale).round() as i32;
+            let height_px = (height * scale).round() as i32;
+            let margin = (24.0 * scale).round() as i32;
+            let monitor_position = monitor.position();
+            let monitor_size = monitor.size();
+            let x = (monitor_position.x + monitor_size.width as i32 - width_px - margin)
+                .max(monitor_position.x);
+            let y = (monitor_position.y + monitor_size.height as i32 - height_px - margin)
+                .max(monitor_position.y);
+            attributes = attributes.with_position(PhysicalPosition::new(x, y));
+        }
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        let surface = self.instance.create_surface(window.clone())?;
+        let size = window.inner_size();
+        let config = surface
+            .get_default_config(&self.adapter, size.width.max(1), size.height.max(1))
+            .ok_or("the GPU cannot present to the picture-in-picture window")?;
+        surface.configure(&self.device, &config);
+        let mut pip = create_window_view(window, surface, config, &self.device)?;
+        self.video
+            .move_to_renderer(&mut self.main_view.renderer, &mut pip.renderer);
+        self.pip_view = Some(pip);
+        if niri::is_niri() {
+            niri::compact_async(true, width, height, Some("PiP"));
+        }
+        self.main_view.window.request_redraw();
+        if let Some(pip) = &self.pip_view {
+            pip.window.request_redraw();
+        }
+        Ok(())
+    }
+
+    fn refresh_title(&mut self) {
+        let Some(state) = self.video.state() else {
+            return;
+        };
+        let status = status_text(state.status, self.video.strings());
+        let total = state.duration.map_or_else(|| "--:--".into(), format_time);
+        let volume = if !self.audio_enabled {
+            "Muted".to_owned()
+        } else if state.muted {
+            "Vol 0%".to_owned()
+        } else {
+            format!("Vol {:.0}%", state.volume * 100.0)
+        };
+        let position = state
+            .duration
+            .map_or(state.position, |end| state.position.min(end));
+        let title = format!(
+            "{} — {status} · {} / {total} · {volume} · {}×",
+            self.filename,
+            format_time(position),
+            state.speed
+        );
+        self.title_second = position.as_secs();
+        if title != self.last_title {
+            self.main_view.window.set_title(&title);
+            self.last_title = title;
+        }
+    }
+
+    fn redraw(&mut self, window_id: WindowId) -> Result<(), Box<dyn Error>> {
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let is_main = self.main_view.window.id() == window_id;
+        if is_main {
+            if self.pip_view.is_some() {
+                let flag = self.pip_request.clone();
+                render_window(&mut self.main_view, &device, &queue, |ui, _renderer| {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("视频正在画中画小窗播放").size(20.0));
+                            if ui.button("返回主窗口").clicked() {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                        });
+                    });
+                    Ok(())
+                })?;
+            } else {
+                let video = &mut self.video;
+                render_window(&mut self.main_view, &device, &queue, |ui, renderer| {
+                    video.ui(ui, renderer).map(|_| ())
+                })?;
+            }
+        } else if let Some(pip) = self.pip_view.as_mut() {
+            let video = &mut self.video;
+            render_window(pip, &device, &queue, |ui, renderer| {
+                video.ui(ui, renderer).map(|_| ())
+            })?;
+        }
+
+        if let Some(info) = self.video.info()
+            && info.delivered_video_frames != self.frames
+        {
             self.frames = info.delivered_video_frames;
             if (self.frames == 1 || self.frames.is_multiple_of(60))
                 && let Some(frame) = info.last_decoded_frame
@@ -416,321 +666,134 @@ impl State {
                     frame.position, frame.width, frame.height, frame.path
                 );
             }
-            self.window.request_redraw();
-        }
-        let position = info
-            .duration
-            .map_or(info.position, |end| info.position.min(end));
-        if self.done
-            || was_seeking != self.player.is_seeking()
-            || position.as_secs() != self.title_second
-        {
-            self.refresh_title();
-            // Keep the egui status text in sync with the title.
-            self.window.request_redraw();
-        }
-        Ok(())
-    }
-
-    fn control(&mut self, key: Key, repeat: bool) -> Result<(), PlayerError> {
-        let step = Duration::from_secs(if self.modifiers.shift_key() { 30 } else { 5 });
-        match key.as_ref() {
-            Key::Named(NamedKey::Space) if !repeat => self.toggle_play()?,
-            Key::Named(NamedKey::ArrowLeft) => {
-                self.seek(self.player.position().saturating_sub(step))?
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                self.seek(self.player.position().saturating_add(step))?
-            }
-            Key::Named(NamedKey::Home) => self.seek(Duration::ZERO)?,
-            Key::Named(NamedKey::ArrowUp) => {
-                self.player
-                    .set_volume((self.player.volume() + 0.05).min(1.0))?;
-            }
-            Key::Named(NamedKey::ArrowDown) => {
-                self.player
-                    .set_volume((self.player.volume() - 0.05).max(0.0))?;
-            }
-            Key::Character("[") => self.change_speed(false)?,
-            Key::Character("]") => self.change_speed(true)?,
-            Key::Character("0") => self.player.set_speed(1.0)?,
-            _ => return Ok(()),
         }
         self.refresh_title();
         Ok(())
-    }
-
-    fn toggle_play(&mut self) -> Result<(), PlayerError> {
-        if self.done {
-            self.seek(Duration::ZERO)?;
-            self.player.play();
-        } else if self.player.is_playing() {
-            self.player.pause();
-        } else {
-            self.player.play();
-        }
-        self.refresh_title();
-        Ok(())
-    }
-
-    fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
-        self.player.seek(position)?;
-        self.done = false;
-        self.refresh_title();
-        Ok(())
-    }
-
-    fn change_speed(&mut self, faster: bool) -> Result<(), PlayerError> {
-        let speed = self.player.speed();
-        let next = if faster {
-            SPEEDS.into_iter().find(|&rate| rate > speed)
-        } else {
-            SPEEDS.into_iter().rev().find(|&rate| rate < speed)
-        };
-        if let Some(next) = next {
-            self.player.set_speed(next)?;
-        }
-        Ok(())
-    }
-
-    fn refresh_title(&mut self) {
-        let duration = self.player.duration();
-        let position = self.player.position();
-        let position = duration.map_or(position, |end| position.min(end));
-        self.title_second = position.as_secs();
-        let elapsed = format_time(position);
-        let total = duration.map(|end| format!(" / {}", format_time(end)));
-        let status = if self.done {
-            "Ended"
-        } else if self.player.is_seeking() {
-            "Seeking"
-        } else if self.player.is_playing() {
-            "Playing"
-        } else {
-            "Paused"
-        };
-        let volume = if self.audio_enabled {
-            format!("Vol {:.0}%", self.player.volume() * 100.0)
-        } else {
-            "Muted".into()
-        };
-        self.window.set_title(&format!(
-            "{} — {status} · {elapsed}{} · {volume} · {}×",
-            self.filename,
-            total.unwrap_or_default(),
-            self.player.speed()
-        ));
-    }
-
-    fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(self.player.device(), &self.config);
-    }
-
-    fn redraw(&mut self) -> Result<(), Box<dyn Error>> {
-        self.next_repaint = None;
-        let raw_input = self.egui_state.take_egui_input(&self.window);
-        let ctx = self.egui_ctx.clone();
-        let mut output = ctx.run_ui(raw_input, |ui| self.ui(ui));
-
-        self.egui_state
-            .handle_platform_output(&self.window, output.platform_output);
-
-        for (id, deltas) in output.textures_delta.set.drain() {
-            for delta in deltas {
-                self.renderer
-                    .update_texture(self.player.device(), self.player.queue(), id, &delta);
-            }
-        }
-        let paint_jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: output.pixels_per_point,
-        };
-
-        let texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(self.player.device(), &self.config);
-                self.window.request_redraw();
-                return Ok(());
-            }
-            // Timeout, occlusion, and validation failures just skip this frame.
-            _ => return Ok(()),
-        };
-        let view = texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder =
-            self.player
-                .device()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("egui"),
-                });
-        let user_commands = self.renderer.update_buffers(
-            self.player.device(),
-            self.player.queue(),
-            &mut encoder,
-            &paint_jobs,
-            &screen,
-        );
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            self.renderer
-                .render(&mut pass.forget_lifetime(), &paint_jobs, &screen);
-        }
-        self.player.queue().submit(user_commands);
-        self.player.queue().submit([encoder.finish()]);
-        self.player.queue().present(texture);
-
-        for id in output.textures_delta.free.drain() {
-            self.renderer.free_texture(&id);
-        }
-
-        if let Some(viewport) = output.viewport_output.get(&egui::ViewportId::ROOT) {
-            if viewport.repaint_delay.is_zero() {
-                self.window.request_redraw();
-            } else if viewport.repaint_delay != Duration::MAX {
-                self.next_repaint = Instant::now().checked_add(viewport.repaint_delay);
-            }
-        }
-        Ok(())
-    }
-
-    fn ui(&mut self, root: &mut egui::Ui) {
-        egui::Panel::top("controls").show(root, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let play = if self.done {
-                    "⟲ Restart"
-                } else if self.player.is_playing() {
-                    "⏸ Pause"
-                } else {
-                    "▶ Play"
-                };
-                if ui.button(play).on_hover_text("Space").clicked()
-                    && let Err(error) = self.toggle_play()
-                {
-                    warn!("Playback control failed: {error}");
-                }
-                if ui.button("⏮").on_hover_text("Home").clicked()
-                    && let Err(error) = self.seek(Duration::ZERO)
-                {
-                    warn!("Seek failed: {error}");
-                }
-
-                self.seek_slider(ui);
-                self.volume_slider(ui);
-                self.speed_picker(ui);
-
-                let status = if self.done {
-                    "Ended"
-                } else if self.player.is_seeking() {
-                    "Seeking"
-                } else if self.player.is_playing() {
-                    "Playing"
-                } else {
-                    "Paused"
-                };
-                ui.label(format!("{} · {}×", status, self.player.speed()));
-            });
-        });
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(root, |ui| {
-                let size = ui.available_size();
-                self.video.show(ui, size);
-            });
-    }
-
-    fn seek_slider(&mut self, ui: &mut egui::Ui) {
-        let Some(duration) = self.player.duration() else {
-            ui.label(format_time(self.player.position()));
-            return;
-        };
-        if duration.is_zero() {
-            return;
-        }
-        let end = duration.as_secs_f64();
-        let mut seconds = self.player.position().min(duration).as_secs_f64();
-        let response = ui.add_sized(
-            [ui.available_width().clamp(120.0, 320.0), 18.0],
-            egui::Slider::new(&mut seconds, 0.0..=end).show_value(false),
-        );
-        let released = response.drag_stopped();
-        if ((response.changed() && !response.dragged()) || released)
-            && let Err(error) = self.seek(Duration::from_secs_f64(seconds))
-        {
-            warn!("Seek failed: {error}");
-        }
-        ui.label(format!(
-            "{} / {}",
-            format_time(Duration::from_secs_f64(seconds)),
-            format_time(duration)
-        ));
-    }
-
-    fn volume_slider(&mut self, ui: &mut egui::Ui) {
-        let mut percent = self.player.volume() * 100.0;
-        let response = ui.add_enabled(
-            self.audio_enabled,
-            egui::Slider::new(&mut percent, 0.0..=100.0)
-                .suffix("%")
-                .text("Vol"),
-        );
-        if response.changed() {
-            match self.player.set_volume(percent / 100.0) {
-                Ok(()) => self.refresh_title(),
-                Err(error) => warn!("Volume change failed: {error}"),
-            }
-        }
-    }
-
-    fn speed_picker(&mut self, ui: &mut egui::Ui) {
-        let speed = self.player.speed();
-        egui::ComboBox::from_id_salt("speed")
-            .selected_text(format!("{speed}×"))
-            .show_ui(ui, |ui| {
-                for value in SPEEDS {
-                    if ui
-                        .selectable_label((speed - value).abs() < f32::EPSILON, format!("{value}×"))
-                        .clicked()
-                    {
-                        match self.player.set_speed(value) {
-                            Ok(()) => self.refresh_title(),
-                            Err(error) => warn!("Speed change failed: {error}"),
-                        }
-                    }
-                }
-            });
     }
 }
 
-fn format_time(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
+fn render_window(
+    view: &mut WindowView,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    draw: impl FnOnce(&mut egui::Ui, &mut egui_wgpu::Renderer) -> Result<(), PlayerError>,
+) -> Result<(), Box<dyn Error>> {
+    let WindowView {
+        window,
+        surface,
+        config,
+        egui_ctx,
+        egui_state,
+        renderer,
+        viewport_info,
+        next_repaint,
+    } = view;
+    *next_repaint = None;
+    egui_winit::update_viewport_info(viewport_info, egui_ctx, window.as_ref(), false);
+    let mut raw_input = egui_state.take_egui_input(window.as_ref());
+    raw_input
+        .viewports
+        .insert(egui::ViewportId::ROOT, viewport_info.clone());
+    let ctx = egui_ctx.clone();
+    let mut result = Ok(());
+    let mut draw = Some(draw);
+    let mut output = ctx.run_ui(raw_input, |ui| {
+        if let Some(draw) = draw.take() {
+            result = draw(ui, renderer);
+        }
+    });
+    result?;
+    let mut actions_requested = Vec::new();
+    if let Some(viewport_output) = output.viewport_output.get_mut(&egui::ViewportId::ROOT) {
+        let commands = std::mem::take(&mut viewport_output.commands);
+        egui_winit::process_viewport_commands(
+            &ctx,
+            viewport_info,
+            commands,
+            window.as_ref(),
+            &mut actions_requested,
+        );
+    }
+    for action in actions_requested {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            ?action,
+            "egui viewport action is not handled by the player runner"
+        );
+    }
+    egui_state.handle_platform_output(window.as_ref(), output.platform_output);
+
+    for (id, deltas) in output.textures_delta.set.drain() {
+        for delta in deltas {
+            renderer.update_texture(device, queue, id, &delta);
+        }
+    }
+    let paint_jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [config.width, config.height],
+        pixels_per_point: output.pixels_per_point,
+    };
+
+    let texture = match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(texture)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+        wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            surface.configure(device, config);
+            window.request_redraw();
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let texture_view = texture
+        .texture
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("egui"),
+    });
+    let user_commands = renderer.update_buffers(device, queue, &mut encoder, &paint_jobs, &screen);
+    {
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("egui"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &texture_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        renderer.render(&mut pass.forget_lifetime(), &paint_jobs, &screen);
+    }
+    queue.submit(user_commands);
+    queue.submit([encoder.finish()]);
+    queue.present(texture);
+
+    for id in output.textures_delta.free.drain() {
+        renderer.free_texture(&id);
+    }
+
+    if let Some(viewport) = output.viewport_output.get(&egui::ViewportId::ROOT) {
+        if viewport.repaint_delay.is_zero() {
+            window.request_redraw();
+        } else if viewport.repaint_delay != Duration::MAX {
+            *next_repaint = Instant::now().checked_add(viewport.repaint_delay);
+        }
+    }
+    Ok(())
+}
+
+fn status_text(status: PlaybackStatusKind, strings: &Strings) -> &str {
+    match status {
+        PlaybackStatusKind::Paused => &strings.status_paused,
+        PlaybackStatusKind::Buffering => &strings.status_buffering,
+        PlaybackStatusKind::Playing => &strings.status_playing,
+        PlaybackStatusKind::Seeking => &strings.status_seeking,
+        PlaybackStatusKind::Finished => &strings.status_finished,
+        PlaybackStatusKind::Failed => &strings.status_failed,
+    }
 }
 
 fn block_on<T>(operation: impl Future<Output = T>) -> T {

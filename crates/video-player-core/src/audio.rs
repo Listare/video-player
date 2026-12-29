@@ -53,6 +53,10 @@ impl AudioOutput {
         self.sink.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.sink.empty()
+    }
+
     /// Append `count` silent samples to the stereo output.
     pub fn append_silence(&self, count: usize) {
         self.sink

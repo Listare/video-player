@@ -16,7 +16,7 @@ pub use ash;
 pub use audio::{AudioOutput, AudioSink};
 pub use config::{DecodePath, HardwareAcceleration, HardwareBackend, PlayerOptions};
 pub use decoder::{Decoder, FrameEvent, platform_available};
-pub use error::{Error, FfmpegErrorKind, HttpErrorKind};
+pub use error::{Error, FfmpegErrorKind, HookError, HookErrorKind, HttpErrorKind};
 pub use media::{DecodeCapabilities, DecodeMethod, InputOptions, MediaInput, VideoStreamInfo};
 pub use playback::{InputMeter, InputStats, PlaybackInfo, PlaybackStatus, VideoFrameInfo};
 

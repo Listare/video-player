@@ -27,6 +27,17 @@ impl VideoWidget {
         self.gpu.get().map(|(device, queue)| (device, queue))
     }
 
+    /// Bind an already opened player's GPU context so the widget can render
+    /// frames without waiting for its first render pass.
+    pub(crate) fn bind_device(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let _ = self.gpu.set((device.clone(), queue.clone()));
+    }
+
+    /// Drop the displayed frame without touching the renderer's resources.
+    pub(crate) fn clear_frame(&mut self) {
+        self.frame = None;
+    }
+
     /// Pump from an iced update message. Returns whether playback needs more ticks.
     /// The player must use the same wgpu device as the iced renderer.
     pub fn update(&mut self, player: &mut Player) -> Result<bool, Error> {

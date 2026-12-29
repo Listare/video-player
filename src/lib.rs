@@ -3,8 +3,8 @@
 //! - `core` — FFmpeg operations, input probing, audio output, and shared types.
 //! - `wgpu-27` — player and presentation for wgpu 27.
 //! - `wgpu-30` — player and presentation for wgpu 30.
-//! - `egui` — egui 0.38 widget on wgpu 30 (enables `wgpu-30`).
-//! - `iced` — iced 0.14 widget on wgpu 27 (enables `wgpu-27`).
+//! - `egui` — egui 0.38 player component, controls and icons on wgpu 30 (enables `wgpu-30`).
+//! - `iced` — iced 0.14 player component, controls and icons on wgpu 27 (enables `wgpu-27`).
 //! - `tracing` — FFmpeg log forwarding to the `tracing` crate.
 
 #[cfg(feature = "core")]

@@ -57,6 +57,12 @@ impl VideoWidget {
     /// Show a centered, aspect-correct video in the requested logical size.
     pub fn show(&self, ui: &mut ::egui::Ui, size: ::egui::Vec2) -> ::egui::Response {
         let (bounds, response) = ui.allocate_exact_size(size, ::egui::Sense::hover());
+        self.paint(ui, bounds);
+        response
+    }
+
+    /// Paint the current frame into an already allocated rectangle.
+    pub(crate) fn paint(&self, ui: &::egui::Ui, bounds: ::egui::Rect) {
         if let (Some(frame), Some((_, id))) = (&self.frame, self.textures.front())
             && bounds.is_positive()
         {
@@ -73,13 +79,40 @@ impl VideoWidget {
                 ::egui::Color32::WHITE,
             );
         }
-        response
     }
 
     pub fn clear(&mut self, renderer: &mut egui_wgpu::Renderer) {
+        self.clear_textures(renderer);
+        self.frame = None;
+    }
+
+    /// Free native texture registrations in `renderer` while keeping the
+    /// current frame.
+    pub fn clear_textures(&mut self, renderer: &mut egui_wgpu::Renderer) {
         for (_, id) in self.textures.drain(..) {
             renderer.free_texture(&id);
         }
+    }
+
+    /// Move the current frame's texture registration from `old` to `new`.
+    /// Both renderers must use `device`. Used when the player view moves
+    /// between windows.
+    pub fn move_to_renderer(
+        &mut self,
+        device: Option<&wgpu::Device>,
+        old: &mut egui_wgpu::Renderer,
+        new: &mut egui_wgpu::Renderer,
+    ) {
+        self.clear_textures(old);
+        if let (Some(frame), Some(device)) = (&self.frame, device) {
+            let view = frame.texture.create_view(&Default::default());
+            let id = new.register_native_texture(device, &view, wgpu::FilterMode::Linear);
+            self.textures.push_front((frame.texture.clone(), id));
+        }
+    }
+
+    /// Drop the displayed frame without touching egui renderer registrations.
+    pub(crate) fn clear_frame(&mut self) {
         self.frame = None;
     }
 }

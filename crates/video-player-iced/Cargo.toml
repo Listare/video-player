@@ -7,6 +7,16 @@ edition = "2024"
 name = "video_player_iced"
 path = "src/lib.rs"
 
+[features]
+default = []
+runner = []
+tracing = ["video-player-wgpu-27/tracing", "dep:tracing"]
+
 [dependencies]
 video-player-wgpu-27 = { path = "../video-player-wgpu-27" }
-iced_widget = { version = "0.14.2", features = ["wgpu"] }
+iced_widget = { version = "0.14.2", features = ["wgpu", "svg"] }
+iced_runtime = "0.14.0"
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+iced = { version = "0.14.0", default-features = false, features = ["wgpu", "x11", "wayland", "thread-pool"] }

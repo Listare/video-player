@@ -12,10 +12,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use video_player::wgpu30::{
-    DecodeMethod, Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions,
-    MediaInput, Player, PlayerOptions, VideoFrame, VideoPassLayout, VideoRect, VideoRenderer, wgpu,
+    Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions, MediaInput, Player,
+    PlayerOptions, VideoFrame, VideoPassLayout, VideoRect, VideoRenderer, playback_backends,
+    select_player as select_opened_player, surface_adapters, wgpu,
 };
 use winit::{
     application::ApplicationHandler,
@@ -258,73 +259,6 @@ struct State {
     frames: u64,
 }
 
-fn method_matches(method: DecodeMethod, options: PlayerOptions) -> bool {
-    let candidate = method.apply(options);
-    if candidate.hardware == HardwareAcceleration::Disabled {
-        return matches!(
-            options.hardware,
-            HardwareAcceleration::Disabled | HardwareAcceleration::Preferred
-        );
-    }
-    if options.hardware_backend != HardwareBackend::Auto
-        && options.hardware_backend != candidate.hardware_backend
-    {
-        return false;
-    }
-    match options.hardware {
-        HardwareAcceleration::Disabled => false,
-        HardwareAcceleration::Required => candidate.hardware == HardwareAcceleration::Required,
-        HardwareAcceleration::Preferred | HardwareAcceleration::RequireHardware => true,
-    }
-}
-
-fn select_player<'a>(
-    mut input: MediaInput,
-    adapters: &'a [wgpu::Adapter],
-    options: PlayerOptions,
-) -> Result<(Player, &'a wgpu::Adapter), PlayerError> {
-    let descriptor = wgpu::DeviceDescriptor::default();
-    let mut candidates: Vec<_> = adapters
-        .iter()
-        .flat_map(|adapter| {
-            input
-                .decode_methods(adapter)
-                .into_iter()
-                .filter(|&method| method_matches(method, options))
-                .map(move |method| (adapter, method))
-        })
-        .collect();
-    // Across all adapters, try zero-copy before allowing readback. A stable
-    // sort preserves the adapter preference within each group.
-    candidates.sort_by_key(|(_, method)| match method {
-        DecodeMethod::VulkanVideo => 0,
-        method => match method.apply(options).hardware {
-            HardwareAcceleration::Required => 1,
-            HardwareAcceleration::Disabled => 3,
-            _ => 2,
-        },
-    });
-
-    let mut last_error = PlayerError::Hardware("no decoder matches the requested options");
-    for (adapter, method) in candidates {
-        let name = adapter.get_info().name;
-        info!(adapter = %name, ?method, "Trying decoder");
-        // Initialization, playback and queue submissions run on the render thread.
-        match block_on(unsafe { input.prepare(method, adapter, &descriptor, options) }) {
-            Ok(prepared) => {
-                info!(adapter = %name, ?method, path = ?prepared.first_frame().path, "Selected decoder");
-                return Ok((prepared.into_player(), adapter));
-            }
-            Err(failed) => {
-                warn!(adapter = %name, ?method, error = %failed.error, "Decoder attempt failed");
-                last_error = failed.error;
-                input = failed.input;
-            }
-        }
-    }
-    Err(last_error)
-}
-
 fn start(
     source: &Path,
     media: &InputOptions,
@@ -339,51 +273,23 @@ fn start(
         )?,
     );
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = match (cfg!(windows), options.hardware_backend) {
-        (true, HardwareBackend::D3d12) => wgpu::Backends::DX12,
-        (true, HardwareBackend::Auto) => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
-        _ => wgpu::Backends::VULKAN,
-    };
-    let backends = descriptor.backends;
+    descriptor.backends = playback_backends(options);
     let instance = wgpu::Instance::new(descriptor);
     let surface = instance.create_surface(window.clone())?;
-    let adapters = if options.hardware_backend == HardwareBackend::Auto
-        && options.hardware != HardwareAcceleration::Disabled
-    {
-        let mut adapters = block_on(instance.enumerate_adapters(backends));
-        adapters.retain(|adapter| adapter.is_surface_supported(&surface));
-        adapters.sort_by_key(|adapter| match adapter.get_info().device_type {
-            wgpu::DeviceType::DiscreteGpu => 0,
-            wgpu::DeviceType::IntegratedGpu => 1,
-            wgpu::DeviceType::VirtualGpu => 2,
-            wgpu::DeviceType::Other => 3,
-            wgpu::DeviceType::Cpu => 4,
-        });
-        if adapters.is_empty() {
-            return Err("no GPU adapter can present to this window".into());
-        }
-        adapters
-    } else {
-        vec![block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: if cfg!(target_os = "linux")
-                    && options.hardware_backend == HardwareBackend::Vaapi
-                {
-                    wgpu::PowerPreference::LowPower
-                } else {
-                    wgpu::PowerPreference::HighPerformance
-                },
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            },
-        ))?]
-    };
+    let adapters = block_on(surface_adapters(&instance, &surface, options))?;
     let input = MediaInput::open_with_options(source, media)?;
     info!(video = ?input.video(), "Probed video stream");
-    let (mut player, adapter) = select_player(input, &adapters, options)?;
+    let opened = block_on(select_opened_player(
+        input,
+        &adapters,
+        &wgpu::DeviceDescriptor::default(),
+        options,
+    ))?;
+    let adapter = opened.adapter().clone();
+    let mut player = opened.into_player();
     let size = window.inner_size();
     let config = surface
-        .get_default_config(adapter, size.width.max(1), size.height.max(1))
+        .get_default_config(&adapter, size.width.max(1), size.height.max(1))
         .ok_or("the GPU cannot present to this window")?;
     surface.configure(player.device(), &config);
     let renderer = VideoRenderer::new(

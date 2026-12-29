@@ -15,6 +15,15 @@ pub(crate) const EXTENSIONS: [&std::ffi::CStr; 4] = [
     ash::ext::queue_family_foreign::NAME,
 ];
 
+pub(crate) fn is_supported(device: &wgpu::Device) -> bool {
+    let Some(hal) = (unsafe { device.as_hal::<Api>() }) else {
+        return false;
+    };
+    EXTENSIONS
+        .iter()
+        .all(|ext| hal.enabled_device_extensions().contains(ext))
+}
+
 pub(crate) fn render_node(device: &wgpu::Device) -> Option<std::ffi::CString> {
     let hal = unsafe { device.as_hal::<Api>() }?;
     drm_render_node(

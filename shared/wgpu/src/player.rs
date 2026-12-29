@@ -59,9 +59,24 @@ impl Drop for VideoFrame {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PerformanceSample {
+    observed_fps: f32,
+    skip_ratio: f32,
+}
+
+impl PerformanceSample {
+    fn cmp_quality(self, other: Self) -> std::cmp::Ordering {
+        self.observed_fps
+            .total_cmp(&other.observed_fps)
+            .then_with(|| other.skip_ratio.total_cmp(&self.skip_ratio))
+    }
+}
+
 struct AutoDecodeState {
     policy: AutoDecodeOptions,
     candidates: Vec<DecodeBackend>,
+    samples: Vec<Option<PerformanceSample>>,
     current: usize,
     switches: u32,
     exhausted: bool,
@@ -73,9 +88,11 @@ struct AutoDecodeState {
 
 impl AutoDecodeState {
     fn new(policy: AutoDecodeOptions, candidates: Vec<DecodeBackend>, current: usize) -> Self {
+        let count = candidates.len();
         Self {
             policy,
             candidates,
+            samples: vec![None; count],
             current,
             switches: 0,
             exhausted: false,
@@ -86,12 +103,31 @@ impl AutoDecodeState {
         }
     }
 
-    fn next_index_after(&self, index: usize) -> Option<usize> {
-        let current = self.candidates.get(index)?;
+    fn record_sample(&mut self, sample: PerformanceSample) {
+        if let Some(slot) = self.samples.get_mut(self.current) {
+            *slot = Some(sample);
+        }
+    }
+
+    fn ranked_tried_indices(&self) -> Vec<usize> {
+        let mut tried: Vec<(usize, PerformanceSample)> = self
+            .samples
+            .iter()
+            .enumerate()
+            .filter_map(|(index, sample)| sample.map(|sample| (index, sample)))
+            .collect();
+        tried.sort_by(|(a_idx, a), (b_idx, b)| {
+            b.cmp_quality(*a).then_with(|| a_idx.cmp(b_idx))
+        });
+        tried.into_iter().map(|(index, _)| index).collect()
+    }
+
+    fn next_index_after(&self, after: usize) -> Option<usize> {
+        let current = self.candidates.get(self.current)?;
         if !current.method.is_hardware() {
             return None;
         }
-        for (next, candidate) in self.candidates.iter().enumerate().skip(index + 1) {
+        for (next, candidate) in self.candidates.iter().enumerate().skip(after + 1) {
             // Switching between readback and zero-copy on the same GPU cannot
             // improve decode throughput; move to another device or software.
             if candidate.method.is_hardware() && candidate.device_key == current.device_key {
@@ -822,16 +858,33 @@ impl Player {
         } else {
             0.0
         };
+        if let Some(auto) = self.auto.as_mut() {
+            auto.record_sample(PerformanceSample {
+                observed_fps: observed,
+                skip_ratio,
+            });
+        }
         if observed + 0.5 < target_fps || (skips > 0 && skip_ratio > 0.1) {
             #[cfg(feature = "tracing")]
             tracing::warn!(
                 observed_fps = observed,
                 target_fps,
                 skipped_frames = skips,
+                skip_ratio,
                 current = %self.backend.label,
                 "Automatic decoder performance below target"
             );
             self.switch_auto_decode()?;
+        } else {
+            #[cfg(feature = "tracing")]
+            tracing::debug!(
+                observed_fps = observed,
+                target_fps,
+                skipped_frames = skips,
+                skip_ratio,
+                current = %self.backend.label,
+                "Automatic decoder performance within target"
+            );
         }
         Ok(())
     }
@@ -840,78 +893,282 @@ impl Player {
         let Some(auto) = self.auto.as_ref() else {
             return Ok(());
         };
-        let mut index = auto.current;
+        let original_index = auto.current;
+        let mut index = original_index;
         let position = self.position();
+        let original = self.backend.clone();
+        let mut decoder_reset = false;
         let mut last_error = None;
-        loop {
-            let Some(next) = self
-                .auto
-                .as_ref()
-                .and_then(|auto| auto.next_index_after(index))
-            else {
-                if let Some(auto) = self.auto.as_mut() {
-                    auto.exhausted = true;
+        let options = self.options;
+        let device = self.renderer.device().clone();
+
+        while let Some(next) = self
+            .auto
+            .as_ref()
+            .and_then(|auto| auto.next_index_after(index))
+        {
+            let candidate = self.auto.as_ref().expect("auto state exists").candidates[next].clone();
+            #[cfg(feature = "tracing")]
+            tracing::info!(
+                from = %original.label,
+                candidate = %candidate.label,
+                "Trying automatic decoder candidate"
+            );
+            // Open the hardware device before tearing down the active decoder,
+            // so unavailable backends (e.g. VDPAU without X11) are skipped cleanly.
+            let decode_device = match candidate.open(&device) {
+                Ok(decode_device) => decode_device,
+                Err(error) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        candidate = %candidate.label,
+                        error = %error,
+                        "Skipping unavailable automatic decoder candidate"
+                    );
+                    last_error = Some(error);
+                    index = next;
+                    continue;
                 }
-                return match last_error {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                };
             };
-            let backend = self.auto.as_ref().expect("auto state exists").candidates[next].clone();
+
             self.decoder.reset();
-            let options = self.options;
-            let device = self.renderer.device().clone();
-            match backend.open(&device).and_then(|decode_device| {
-                Self::start_decoder(&mut self.decoder, decode_device.as_ref(), options, false)
-            }) {
-                Ok(_) => {
-                    if self.audio.is_none() && options.audio && self.decoder.has_audio() {
-                        match AudioOutput::open(options.volume) {
-                            Ok(audio) => self.audio = Some(audio),
-                            Err(error) => {
-                                self.decoder.reset();
-                                last_error = Some(error);
-                                index = next;
-                                continue;
-                            }
-                        }
-                    }
-                    let previous = std::mem::replace(&mut self.backend, backend);
-                    #[cfg(not(feature = "tracing"))]
-                    let _ = previous;
-                    self.last_decoded_frame = None;
-                    self.failed = false;
-                    // Some drivers only reject the stream or texture import on
-                    // the first decoded frame. Verify it before accepting a switch.
-                    self.seek(position)?;
-                    if let Err(error) = self.prepare_first_frame() {
-                        self.decoder.reset();
-                        last_error = Some(error);
-                        index = next;
-                        continue;
-                    }
-                    if let Some(auto) = self.auto.as_mut() {
+            decoder_reset = true;
+            match self.try_activate_backend(&candidate, decode_device.as_ref(), options, position) {
+                Ok(()) => {
+                    let switches = if let Some(auto) = self.auto.as_mut() {
                         auto.current = next;
                         auto.switches = auto.switches.saturating_add(1);
                         auto.window_start = None;
                         auto.warmup_until = Instant::now() + auto.policy.warmup;
                         auto.exhausted = false;
-                    }
+                        auto.switches
+                    } else {
+                        0
+                    };
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = switches;
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
-                        from = %previous.label,
+                        from = %original.label,
                         to = %self.backend.label,
+                        switches,
                         "Switched automatic decoder"
                     );
                     return Ok(());
                 }
                 Err(error) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        candidate = %candidate.label,
+                        error = %error,
+                        "Automatic decoder candidate failed verification"
+                    );
                     self.decoder.reset();
+                    self.backend = original.clone();
                     last_error = Some(error);
                     index = next;
                 }
             }
         }
+
+        // All candidates have been exhausted; pick the best-performing tried candidate.
+        let ranked = self
+            .auto
+            .as_mut()
+            .map(|auto| {
+                auto.exhausted = true;
+                auto.ranked_tried_indices()
+            })
+            .unwrap_or_default();
+
+        #[cfg(feature = "tracing")]
+        if let Some(auto) = self.auto.as_ref() {
+            let summary: Vec<String> = ranked
+                .iter()
+                .filter_map(|&idx| {
+                    let sample = auto.samples.get(idx).copied().flatten()?;
+                    let label = &auto.candidates[idx].label;
+                    Some(format!(
+                        "{label} (fps={:.1}, skip_ratio={:.2})",
+                        sample.observed_fps, sample.skip_ratio
+                    ))
+                })
+                .collect();
+            tracing::info!(
+                ranked = ?summary,
+                "All automatic decoder candidates exhausted; selecting best tried decoder"
+            );
+        }
+
+        for best in ranked {
+            if best == original_index {
+                if !decoder_reset {
+                    #[cfg(feature = "tracing")]
+                    tracing::info!(
+                        current = %original.label,
+                        "Keeping current decoder as best performing candidate"
+                    );
+                    return Ok(());
+                }
+                let restore = original.open(&device).and_then(|decode_device| {
+                    self.try_activate_backend(&original, decode_device.as_ref(), options, position)
+                });
+                match restore {
+                    Ok(()) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(
+                            current = %original.label,
+                            "Restored original decoder as best performing candidate"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(
+                            candidate = %original.label,
+                            error = %error,
+                            "Failed to restore original decoder"
+                        );
+                        self.decoder.reset();
+                        last_error = Some(error);
+                        continue;
+                    }
+                }
+            }
+            let candidate = self.auto.as_ref().expect("auto state exists").candidates[best].clone();
+            #[cfg(feature = "tracing")]
+            tracing::info!(
+                from = %original.label,
+                candidate = %candidate.label,
+                "Attempting to restore best performing decoder"
+            );
+            let decode_device = match candidate.open(&device) {
+                Ok(decode_device) => decode_device,
+                Err(error) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        candidate = %candidate.label,
+                        error = %error,
+                        "Failed to reopen best performing decoder candidate"
+                    );
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            self.decoder.reset();
+            decoder_reset = true;
+            match self.try_activate_backend(&candidate, decode_device.as_ref(), options, position) {
+                Ok(()) => {
+                    let switches = if let Some(auto) = self.auto.as_mut() {
+                        auto.current = best;
+                        auto.switches = auto.switches.saturating_add(1);
+                        auto.window_start = None;
+                        auto.warmup_until = Instant::now() + auto.policy.warmup;
+                        auto.switches
+                    } else {
+                        0
+                    };
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = switches;
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        from = %original.label,
+                        to = %self.backend.label,
+                        switches,
+                        "All automatic decoders exhausted; restored best performing decoder"
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        candidate = %candidate.label,
+                        error = %error,
+                        "Failed to reactivate best performing decoder candidate"
+                    );
+                    self.decoder.reset();
+                    self.backend = original.clone();
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        if !decoder_reset {
+            return Ok(());
+        }
+        let error = last_error.unwrap_or(Error::Hardware("no usable automatic decoder"));
+        #[cfg(feature = "tracing")]
+        tracing::error!(error = %error, "Failed to restore any automatic decoder candidate");
+        Err(error)
+    }
+
+    fn try_activate_backend(
+        &mut self,
+        backend: &DecodeBackend,
+        decode_device: Option<&DecodeDevice>,
+        options: PlayerOptions,
+        position: Duration,
+    ) -> Result<(), Error> {
+        Self::start_decoder(&mut self.decoder, decode_device, options, false)?;
+        if self.audio.is_none() && options.audio && self.decoder.has_audio() {
+            self.audio = Some(AudioOutput::open(options.volume)?);
+        }
+        self.backend = backend.clone();
+        self.last_decoded_frame = None;
+        self.failed = false;
+
+        // Seek back to the current playback position when the input supports
+        // seeking; live/non-seekable streams continue from the demuxer head.
+        let did_seek = match self.seek(position) {
+            Ok(()) => true,
+            Err(error) => {
+                #[cfg(not(feature = "tracing"))]
+                let _ = error;
+                #[cfg(feature = "tracing")]
+                tracing::info!(
+                    candidate = %backend.label,
+                    error = %error,
+                    "Input is not seekable during decoder switch; continuing from current stream position"
+                );
+                false
+            }
+        };
+        if !did_seek {
+            self.decoded.clear();
+            self.seek_frame = None;
+            self.eof = false;
+            self.seeking = false;
+        }
+
+        // Some drivers only reject the stream or texture import on
+        // the first decoded frame. Verify it before accepting a switch.
+        self.prepare_first_frame()?;
+
+        if !did_seek
+            && let Some(frame) = self.decoded.front()
+        {
+            let pts = frame.position;
+            let volume = self.volume();
+            let speed = self.speed;
+            let playing = self.is_playing();
+            self.clock = pts;
+            self.next_video_pts = pts.saturating_add(frame.duration);
+            if let Some(audio) = &mut self.audio
+                && let Ok(sink) = audio.prepare_sink(volume, speed)
+            {
+                audio.install_sink(sink);
+                self.audio_start = pts.as_secs() * 48_000
+                    + u64::from(pts.subsec_micros()) * 48_000 / 1_000_000;
+                self.audio_cursor = self.audio_start;
+                if playing {
+                    audio.play();
+                }
+            }
+            if playing {
+                self.playing_since = Some(Instant::now());
+            }
+        }
+        Ok(())
     }
 
     fn update_inner(&mut self) -> Result<Option<VideoFrame>, Error> {
@@ -1184,5 +1441,72 @@ mod tests {
             1,
         );
         assert_eq!(readback.next_index_after(1), Some(2));
+
+        // After an intermediate candidate fails, same-device readback for the
+        // original active GPU must still be skipped.
+        let skipped_after_failure = AutoDecodeState::new(
+            AutoDecodeOptions::default(),
+            vec![
+                backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
+                backend("vdpau", DecodeMethod::Readback(HardwareBackend::Vdpau)),
+                backend("gpu-a", DecodeMethod::Readback(HardwareBackend::Vaapi)),
+                backend("software", DecodeMethod::Software),
+            ],
+            0,
+        );
+        assert_eq!(skipped_after_failure.next_index_after(0), Some(1));
+        assert_eq!(skipped_after_failure.next_index_after(1), Some(3));
+        assert_eq!(skipped_after_failure.next_index_after(3), None);
+
+        // Once already on software, no further switch is attempted.
+        let on_software = AutoDecodeState::new(
+            AutoDecodeOptions::default(),
+            vec![
+                backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
+                backend("software", DecodeMethod::Software),
+            ],
+            1,
+        );
+        assert_eq!(on_software.next_index_after(1), None);
+    }
+
+    #[test]
+    fn ranked_tried_indices_prefers_higher_fps_then_lower_skip_ratio_then_earlier() {
+        let mut state = AutoDecodeState::new(
+            AutoDecodeOptions::default(),
+            vec![
+                backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
+                backend("gpu-b", DecodeMethod::Readback(HardwareBackend::Vaapi)),
+                backend("gpu-c", DecodeMethod::Readback(HardwareBackend::Vulkan)),
+                backend("software", DecodeMethod::Software),
+            ],
+            0,
+        );
+        state.record_sample(PerformanceSample {
+            observed_fps: 40.0,
+            skip_ratio: 0.2,
+        });
+        state.current = 1;
+        state.record_sample(PerformanceSample {
+            observed_fps: 40.0,
+            skip_ratio: 0.1,
+        });
+        // index 2 was never sampled (e.g. failed to open)
+        state.current = 3;
+        state.record_sample(PerformanceSample {
+            observed_fps: 15.0,
+            skip_ratio: 0.5,
+        });
+
+        // gpu-b (40fps, 0.1 skip) > gpu-a (40fps, 0.2 skip) > software (15fps)
+        assert_eq!(state.ranked_tried_indices(), vec![1, 0, 3]);
+
+        // Equal fps and skip_ratio prefers earlier candidate in preference order.
+        state.current = 0;
+        state.record_sample(PerformanceSample {
+            observed_fps: 40.0,
+            skip_ratio: 0.1,
+        });
+        assert_eq!(state.ranked_tried_indices(), vec![0, 1, 3]);
     }
 }

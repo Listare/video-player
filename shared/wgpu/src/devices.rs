@@ -100,8 +100,7 @@ pub(super) fn can_import(adapter: &wgpu::Adapter, backend: HardwareBackend, code
                 && !video::planar_features(adapter).is_empty()
         }
         #[cfg(target_os = "linux")]
-        _ => vulkan::supports_vaapi(adapter),
-        #[cfg(not(target_os = "linux"))]
+        HardwareBackend::Vaapi | HardwareBackend::Drm => vulkan::supports_vaapi(adapter),
         _ => false,
     }
 }
@@ -146,14 +145,39 @@ impl SelectionOptions {
             candidates.retain(|b| hooks.filter(&describe(adapter, b.method)));
             candidates.sort_by_key(|b| hooks.rank(&describe(adapter, b.method)));
         }
+        #[cfg(feature = "tracing")]
+        {
+            let labels: Vec<&str> = candidates.iter().map(|b| b.label.as_str()).collect();
+            tracing::info!(
+                candidates = ?labels,
+                runtime_monitoring = self.runtime.is_some(),
+                "Prepared decoder candidates"
+            );
+        }
         let mut last_error = Error::Hardware("no decoder matches the selection");
         for (index, backend) in candidates.iter().enumerate() {
+            #[cfg(feature = "tracing")]
+            tracing::info!(candidate = %backend.label, "Trying decoder candidate");
             let auto = self
                 .runtime
                 .map(|policy| AutoDecodeState::new(policy, candidates.clone(), index));
             match input.prepare_backend_on_device(device, queue, backend.clone(), options, auto) {
-                Ok(prepared) => return Ok(prepared),
+                Ok(prepared) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::info!(
+                        selected = %backend.label,
+                        path = ?prepared.first_frame().path,
+                        "Selected decoder candidate"
+                    );
+                    return Ok(prepared);
+                }
                 Err(failed) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        candidate = %backend.label,
+                        error = %failed.error,
+                        "Decoder candidate failed"
+                    );
                     if let Some((adapter, hooks)) = &mut observer {
                         hooks.on_attempt_failed(&describe(adapter, backend.method), &failed.error);
                     }
@@ -178,7 +202,8 @@ fn candidates(
     for method in methods(caps, |backend| {
         #[cfg(target_os = "linux")]
         {
-            !matches!(backend, HardwareBackend::Vulkan | HardwareBackend::D3d12)
+            matches!(backend, HardwareBackend::Vaapi | HardwareBackend::Drm)
+                && crate::vaapi::is_supported(device)
         }
         #[cfg(not(target_os = "linux"))]
         {

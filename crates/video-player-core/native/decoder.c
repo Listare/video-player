@@ -22,6 +22,9 @@
 #ifndef COBJMACROS
 #define COBJMACROS
 #endif
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/hwcontext_d3d12va.h>
 #endif
 
@@ -62,6 +65,14 @@ typedef struct {
     int vaapi_requested, hardware_format_unavailable;
     int64_t origin;
     uint64_t video_packet_bytes, audio_packet_bytes;
+#ifdef _WIN32
+    ID3D11Texture2D *d3d11_shared;
+    ID3D11Query *d3d11_event;
+    HANDLE d3d11_handle;
+    ID3D11Device *d3d11_device;
+    UINT d3d11_width, d3d11_height;
+    DXGI_FORMAT d3d11_format;
+#endif
 } Decoder;
 
 typedef struct {
@@ -240,7 +251,30 @@ static void clear_probe_packets(Decoder *decoder) {
     decoder->probe_bytes = decoder->probe_count = 0;
 }
 
+#ifdef _WIN32
+static void release_d3d11_shared(Decoder *decoder) {
+    if (decoder->d3d11_handle) {
+        CloseHandle(decoder->d3d11_handle);
+        decoder->d3d11_handle = NULL;
+    }
+    if (decoder->d3d11_event) {
+        ID3D11Query_Release(decoder->d3d11_event);
+        decoder->d3d11_event = NULL;
+    }
+    if (decoder->d3d11_shared) {
+        ID3D11Texture2D_Release(decoder->d3d11_shared);
+        decoder->d3d11_shared = NULL;
+    }
+    decoder->d3d11_device = NULL;
+    decoder->d3d11_width = decoder->d3d11_height = 0;
+    decoder->d3d11_format = DXGI_FORMAT_UNKNOWN;
+}
+#endif
+
 void vp_reset(Decoder *decoder) {
+#ifdef _WIN32
+    release_d3d11_shared(decoder);
+#endif
     av_frame_free(&decoder->frame);
     av_frame_free(&decoder->readback);
     av_packet_free(&decoder->packet);
@@ -757,6 +791,102 @@ int vp_d3d12_frame(const Decoder *decoder, uintptr_t device, D3d12Frame *out) {
         return 0;
     *out = (D3d12Frame){(uintptr_t)frame->texture, (uint32_t)frame->subresource_index};
     return 1;
+}
+
+typedef struct {
+    uintptr_t handle;
+    uint32_t width, height, ten_bit;
+} D3d11SharedFrame;
+
+static const GUID VP_IID_IDXGIResource1 = {
+    0x30961379, 0x4609, 0x4a41, {0x99, 0x8e, 0x54, 0xfe, 0x56, 0x7e, 0xe0, 0xc1}
+};
+
+int vp_d3d11_shared_frame(Decoder *decoder, D3d11SharedFrame *out) {
+    const AVFrame *source = decoder->frame;
+    if (!source || source->format != AV_PIX_FMT_D3D11 || !source->hw_frames_ctx || !source->data[0])
+        return 0;
+    const AVHWFramesContext *frames = (void *)source->hw_frames_ctx->data;
+    const AVD3D11VADeviceContext *dx = frames->device_ctx->hwctx;
+    if (!dx || !dx->device || !dx->device_context)
+        return 0;
+    ID3D11Texture2D *src = (ID3D11Texture2D *)source->data[0];
+    UINT slice = (UINT)(intptr_t)source->data[1];
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D_GetDesc(src, &desc);
+    int ten_bit = desc.Format == DXGI_FORMAT_P010;
+    if (!ten_bit && desc.Format != DXGI_FORMAT_NV12)
+        return 0;
+
+    if (dx->lock)
+        dx->lock(dx->lock_ctx);
+
+    if (!decoder->d3d11_shared || decoder->d3d11_device != dx->device ||
+        decoder->d3d11_width != desc.Width || decoder->d3d11_height != desc.Height ||
+        decoder->d3d11_format != desc.Format) {
+        release_d3d11_shared(decoder);
+        D3D11_TEXTURE2D_DESC shared_desc = {
+            .Width = desc.Width,
+            .Height = desc.Height,
+            .MipLevels = 1,
+            .ArraySize = 1,
+            .Format = desc.Format,
+            .SampleDesc = {1, 0},
+            .Usage = D3D11_USAGE_DEFAULT,
+            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+            .CPUAccessFlags = 0,
+            .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED,
+        };
+        if (FAILED(ID3D11Device_CreateTexture2D(dx->device, &shared_desc, NULL, &decoder->d3d11_shared)))
+            goto fail;
+        IDXGIResource1 *res1 = NULL;
+        if (FAILED(ID3D11Texture2D_QueryInterface(decoder->d3d11_shared, &VP_IID_IDXGIResource1, (void **)&res1)))
+            goto fail;
+        HRESULT hr = IDXGIResource1_CreateSharedHandle(
+            res1, NULL, DXGI_SHARED_RESOURCE_READ, NULL, &decoder->d3d11_handle);
+        IDXGIResource1_Release(res1);
+        if (FAILED(hr) || !decoder->d3d11_handle)
+            goto fail;
+        D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+        if (FAILED(ID3D11Device_CreateQuery(dx->device, &query_desc, &decoder->d3d11_event)))
+            goto fail;
+        decoder->d3d11_device = dx->device;
+        decoder->d3d11_width = desc.Width;
+        decoder->d3d11_height = desc.Height;
+        decoder->d3d11_format = desc.Format;
+    }
+
+    ID3D11DeviceContext_CopySubresourceRegion(
+        dx->device_context,
+        (ID3D11Resource *)decoder->d3d11_shared, 0, 0, 0, 0,
+        (ID3D11Resource *)src, slice, NULL);
+    ID3D11DeviceContext_End(dx->device_context, (ID3D11Asynchronous *)decoder->d3d11_event);
+    ID3D11DeviceContext_Flush(dx->device_context);
+    for (int spins = 0; spins < 50000; ++spins) {
+        HRESULT hr = ID3D11DeviceContext_GetData(
+            dx->device_context, (ID3D11Asynchronous *)decoder->d3d11_event, NULL, 0, 0);
+        if (hr == S_OK)
+            break;
+        if (hr != S_FALSE)
+            goto fail;
+        Sleep(0);
+    }
+
+    if (dx->unlock)
+        dx->unlock(dx->lock_ctx);
+
+    *out = (D3d11SharedFrame){
+        (uintptr_t)decoder->d3d11_handle,
+        desc.Width,
+        desc.Height,
+        (uint32_t)ten_bit,
+    };
+    return 1;
+fail:
+    release_d3d11_shared(decoder);
+    if (dx->unlock)
+        dx->unlock(dx->lock_ctx);
+    return 0;
 }
 #endif
 

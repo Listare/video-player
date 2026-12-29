@@ -28,7 +28,7 @@ pub use ffi::FrameInfo;
 pub mod backend {
     pub use crate::audio::AudioOutput;
     #[cfg(windows)]
-    pub use crate::ffi::D3d12Frame;
+    pub use crate::ffi::{D3d11SharedFrame, D3d12Frame};
     pub use crate::ffi::{InputCounters, VulkanConfig, VulkanFrame};
     pub use crate::playback::{InputMeter, PlaybackBackend};
     #[cfg(target_os = "linux")]

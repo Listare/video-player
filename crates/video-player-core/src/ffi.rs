@@ -120,6 +120,21 @@ pub struct D3d12Frame {
     pub layer: u32,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+#[repr(C)]
+/// D3D11 decode surface copied into a shared NT-handle texture for DX12 import.
+pub struct D3d11SharedFrame {
+    /// Shared NT HANDLE owned by the decoder until reset.
+    pub handle: usize,
+    /// Texture width in pixels.
+    pub width: u32,
+    /// Texture height in pixels.
+    pub height: u32,
+    /// Nonzero for P010 samples.
+    pub ten_bit: u32,
+}
+
 #[derive(Default)]
 #[repr(C)]
 pub struct MediaInfo {
@@ -186,6 +201,11 @@ unsafe extern "C" {
     pub fn vp_dma_buf_export(decoder: *const c_void, frame: *mut DmaBufFrame) -> *mut c_void;
     #[cfg(windows)]
     pub fn vp_d3d12_frame(decoder: *const c_void, device: usize, frame: *mut D3d12Frame) -> c_int;
+    #[cfg(windows)]
+    pub fn vp_d3d11_shared_frame(
+        decoder: *mut c_void,
+        frame: *mut D3d11SharedFrame,
+    ) -> c_int;
     pub fn vp_rgba(
         decoder: *mut c_void,
         destination: *mut u8,

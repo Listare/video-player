@@ -260,6 +260,14 @@ impl Decoder {
         (same_device != 0).then_some(frame)
     }
 
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn d3d11_shared_frame(&mut self) -> Option<crate::D3d11SharedFrame> {
+        let mut frame = crate::D3d11SharedFrame::default();
+        let ok = unsafe { ffi::vp_d3d11_shared_frame(self.pointer(), &mut frame) };
+        (ok != 0).then_some(frame)
+    }
+
     /// Write the current video event to a target without selecting a device.
     pub fn output(&mut self, target: VideoTarget<'_>) -> Result<(), Error> {
         match target {

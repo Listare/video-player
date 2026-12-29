@@ -146,7 +146,9 @@ impl Renderer {
             }
 
             #[cfg(windows)]
-            if let Some(frame) = crate::d3d12::Frame::import(&self.device, decoder, info) {
+            if let Some(frame) = crate::d3d12::Frame::import(&self.device, decoder, info)
+                .or_else(|| crate::d3d12::Frame::import_d3d11(&self.device, decoder, info))
+            {
                 let target = self.target(visible, true);
                 let mut encoder =
                     self.encode_conversion(info, &frame.texture, frame.layer, &target);

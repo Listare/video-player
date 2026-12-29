@@ -1,8 +1,11 @@
 use wgpu::hal::dx12::{Api, Device};
 use windows::{
-    Win32::Graphics::{
-        Direct3D12 as dx,
-        Dxgi::{self as dxgi_api, Common as dxgi},
+    Win32::{
+        Foundation::HANDLE,
+        Graphics::{
+            Direct3D12 as dx,
+            Dxgi::{self as dxgi_api, Common as dxgi},
+        },
     },
     core::Interface,
 };
@@ -163,5 +166,48 @@ impl Frame {
             texture,
             layer: frame.layer,
         })
+    }
+
+    pub(crate) fn import_d3d11(
+        device: &wgpu::Device,
+        decoder: &mut Decoder,
+        info: FrameInfo,
+    ) -> Option<Self> {
+        let hal = unsafe { device.as_hal::<Api>() }?;
+        let shared = decoder.d3d11_shared_frame()?;
+        let format = video::plane_format(
+            device,
+            info,
+            shared.width,
+            shared.height,
+            shared.ten_bit != 0,
+        )?;
+        let mut resource: Option<dx::ID3D12Resource> = None;
+        unsafe {
+            hal.raw_device()
+                .OpenSharedHandle(HANDLE(shared.handle as *mut _), &mut resource)
+                .ok()?;
+        }
+        let resource = resource?;
+        let size = wgpu::Extent3d {
+            width: shared.width,
+            height: shared.height,
+            depth_or_array_layers: 1,
+        };
+        let (_, desc) = video::input_descriptors(size, format);
+        let texture =
+            unsafe { Device::texture_from_raw(resource, format, desc.dimension, size, 1, 1) };
+        drop(hal);
+        let texture = unsafe {
+            #[cfg(wgpu_27)]
+            {
+                device.create_texture_from_hal::<Api>(texture, &desc)
+            }
+            #[cfg(wgpu_30)]
+            {
+                device.create_texture_from_hal::<Api>(texture, &desc, wgpu::TextureUses::PRESENT)
+            }
+        };
+        Some(Self { texture, layer: 0 })
     }
 }

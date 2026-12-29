@@ -77,6 +77,8 @@ struct AutoDecodeState {
     policy: AutoDecodeOptions,
     candidates: Vec<DecodeBackend>,
     samples: Vec<Option<PerformanceSample>>,
+    failed: Vec<bool>,
+    slow_devices: Vec<String>,
     current: usize,
     switches: u32,
     exhausted: bool,
@@ -89,10 +91,16 @@ struct AutoDecodeState {
 impl AutoDecodeState {
     fn new(policy: AutoDecodeOptions, candidates: Vec<DecodeBackend>, current: usize) -> Self {
         let count = candidates.len();
+        let mut failed = vec![false; count];
+        for slot in failed.iter_mut().take(current.min(count)) {
+            *slot = true;
+        }
         Self {
             policy,
             candidates,
             samples: vec![None; count],
+            failed,
+            slow_devices: Vec::new(),
             current,
             switches: 0,
             exhausted: false,
@@ -109,11 +117,41 @@ impl AutoDecodeState {
         }
     }
 
+    fn mark_candidate_failed(&mut self, index: usize) {
+        if let Some(slot) = self.failed.get_mut(index) {
+            *slot = true;
+        }
+    }
+
+    fn mark_current_failed(&mut self) {
+        self.mark_candidate_failed(self.current);
+    }
+
+    fn mark_current_device_slow(&mut self) {
+        let Some(current) = self.candidates.get(self.current) else {
+            return;
+        };
+        if current.method.is_hardware()
+            && !self.slow_devices.iter().any(|k| k == &current.device_key)
+        {
+            self.slow_devices.push(current.device_key.clone());
+        }
+    }
+
+    fn is_device_slow(&self, candidate: &DecodeBackend) -> bool {
+        candidate.method.is_hardware()
+            && self
+                .slow_devices
+                .iter()
+                .any(|key| key == &candidate.device_key)
+    }
+
     fn ranked_tried_indices(&self) -> Vec<usize> {
         let mut tried: Vec<(usize, PerformanceSample)> = self
             .samples
             .iter()
             .enumerate()
+            .filter(|(index, _)| !self.failed.get(*index).copied().unwrap_or(false))
             .filter_map(|(index, sample)| sample.map(|sample| (index, sample)))
             .collect();
         tried.sort_by(|(a_idx, a), (b_idx, b)| {
@@ -122,20 +160,58 @@ impl AutoDecodeState {
         tried.into_iter().map(|(index, _)| index).collect()
     }
 
-    fn next_index_after(&self, after: usize) -> Option<usize> {
+    /// Next candidate when switching due to low performance:
+    /// skip all methods on the current GPU and any previously slow GPU so we
+    /// only switch between distinct physical devices (or to CPU software).
+    fn next_for_low_performance(&self, after: usize) -> Option<usize> {
         let current = self.candidates.get(self.current)?;
         if !current.method.is_hardware() {
             return None;
         }
         for (next, candidate) in self.candidates.iter().enumerate().skip(after + 1) {
-            // Switching between readback and zero-copy on the same GPU cannot
-            // improve decode throughput; move to another device or software.
-            if candidate.method.is_hardware() && candidate.device_key == current.device_key {
+            if self.failed.get(next).copied().unwrap_or(false) {
+                continue;
+            }
+            if candidate.method.is_hardware()
+                && (candidate.device_key == current.device_key || self.is_device_slow(candidate))
+            {
                 continue;
             }
             return Some(next);
         }
         None
+    }
+
+    /// Next candidate when the active decoder failed (not low performance):
+    /// first try another non-failed method on the same device, then another
+    /// non-slow device or CPU software, and finally any remaining non-failed
+    /// candidate.
+    fn next_for_failure(&self) -> Option<usize> {
+        let current = self.candidates.get(self.current)?;
+        if current.method.is_hardware() && !self.is_device_slow(current) {
+            if let Some((index, _)) =
+                self.candidates.iter().enumerate().find(|(index, candidate)| {
+                    !self.failed.get(*index).copied().unwrap_or(false)
+                        && candidate.method.is_hardware()
+                        && candidate.device_key == current.device_key
+                })
+            {
+                return Some(index);
+            }
+        }
+        if let Some((index, _)) =
+            self.candidates.iter().enumerate().find(|(index, candidate)| {
+                !self.failed.get(*index).copied().unwrap_or(false)
+                    && !self.is_device_slow(candidate)
+            })
+        {
+            return Some(index);
+        }
+        self.candidates
+            .iter()
+            .enumerate()
+            .find(|(index, _)| !self.failed.get(*index).copied().unwrap_or(false))
+            .map(|(index, _)| index)
     }
 }
 
@@ -777,22 +853,39 @@ impl Player {
         }
         let result = self.update_inner();
         self.sample_input();
-        match &result {
-            Ok(Some(_)) => self.delivered_video_frames += 1,
-            Ok(None) => {}
-            Err(_) => {
+        match result {
+            Ok(Some(frame)) => {
+                self.delivered_video_frames += 1;
+                if let Err(error) = self.monitor_auto_decode() {
+                    self.failed = true;
+                    self.pause();
+                    return Err(error);
+                }
+                Ok(Some(frame))
+            }
+            Ok(None) => {
+                if let Err(error) = self.monitor_auto_decode() {
+                    self.failed = true;
+                    self.pause();
+                    return Err(error);
+                }
+                Ok(None)
+            }
+            Err(error) => {
+                if self.auto.is_some()
+                    && matches!(
+                        error,
+                        Error::Hardware(_) | Error::Ffmpeg { .. } | Error::InvalidFrame
+                    )
+                    && self.recover_auto_decode_from_failure(&error).is_ok()
+                {
+                    return Ok(None);
+                }
                 self.failed = true;
                 self.pause();
+                Err(error)
             }
         }
-        if result.is_ok()
-            && let Err(error) = self.monitor_auto_decode()
-        {
-            self.failed = true;
-            self.pause();
-            return Err(error);
-        }
-        result
     }
 
     fn monitor_auto_decode(&mut self) -> Result<(), Error> {
@@ -889,10 +982,86 @@ impl Player {
         Ok(())
     }
 
+    fn recover_auto_decode_from_failure(&mut self, cause: &Error) -> Result<(), Error> {
+        let Some(auto) = self.auto.as_mut() else {
+            return Err(Error::Hardware("automatic decode is not enabled"));
+        };
+        auto.mark_current_failed();
+        let original = self.backend.clone();
+        let position = self.position();
+        let options = self.options;
+        let device = self.renderer.device().clone();
+        let mut last_error = None;
+
+        #[cfg(not(feature = "tracing"))]
+        let _ = cause;
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            current = %original.label,
+            error = %cause,
+            "Active decoder failed; trying fallback candidate"
+        );
+
+        while let Some(next) = self.auto.as_ref().and_then(|auto| auto.next_for_failure()) {
+            let candidate = self.auto.as_ref().expect("auto state exists").candidates[next].clone();
+            #[cfg(feature = "tracing")]
+            tracing::info!(
+                from = %original.label,
+                candidate = %candidate.label,
+                "Trying fallback decoder candidate after failure"
+            );
+            let decode_device = match candidate.open(&device) {
+                Ok(decode_device) => decode_device,
+                Err(error) => {
+                    if let Some(auto) = self.auto.as_mut() {
+                        auto.mark_candidate_failed(next);
+                    }
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            self.decoder.reset();
+            match self.try_activate_backend(&candidate, decode_device.as_ref(), options, position) {
+                Ok(()) => {
+                    let switches = if let Some(auto) = self.auto.as_mut() {
+                        auto.current = next;
+                        auto.switches = auto.switches.saturating_add(1);
+                        auto.window_start = None;
+                        auto.warmup_until = Instant::now() + auto.policy.warmup;
+                        auto.exhausted = false;
+                        auto.switches
+                    } else {
+                        0
+                    };
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = switches;
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        from = %original.label,
+                        to = %self.backend.label,
+                        switches,
+                        "Switched decoder after failure"
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    if let Some(auto) = self.auto.as_mut() {
+                        auto.mark_candidate_failed(next);
+                    }
+                    self.decoder.reset();
+                    self.backend = original.clone();
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or(Error::Hardware("all decoder candidates failed")))
+    }
+
     fn switch_auto_decode(&mut self) -> Result<(), Error> {
-        let Some(auto) = self.auto.as_ref() else {
+        let Some(auto) = self.auto.as_mut() else {
             return Ok(());
         };
+        auto.mark_current_device_slow();
         let original_index = auto.current;
         let mut index = original_index;
         let position = self.position();
@@ -905,7 +1074,7 @@ impl Player {
         while let Some(next) = self
             .auto
             .as_ref()
-            .and_then(|auto| auto.next_index_after(index))
+            .and_then(|auto| auto.next_for_low_performance(index))
         {
             let candidate = self.auto.as_ref().expect("auto state exists").candidates[next].clone();
             #[cfg(feature = "tracing")]
@@ -925,6 +1094,9 @@ impl Player {
                         error = %error,
                         "Skipping unavailable automatic decoder candidate"
                     );
+                    if let Some(auto) = self.auto.as_mut() {
+                        auto.mark_candidate_failed(next);
+                    }
                     last_error = Some(error);
                     index = next;
                     continue;
@@ -963,6 +1135,9 @@ impl Player {
                         error = %error,
                         "Automatic decoder candidate failed verification"
                     );
+                    if let Some(auto) = self.auto.as_mut() {
+                        auto.mark_candidate_failed(next);
+                    }
                     self.decoder.reset();
                     self.backend = original.clone();
                     last_error = Some(error);
@@ -1419,56 +1594,64 @@ mod tests {
     }
 
     #[test]
-    fn auto_fallback_skips_same_device_and_reaches_software() {
+    fn auto_fallback_switches_between_devices_on_low_performance() {
         let candidates = vec![
-            backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
-            backend("gpu-a", DecodeMethod::Readback(HardwareBackend::Vaapi)),
-            backend("gpu-b", DecodeMethod::Readback(HardwareBackend::Vaapi)),
+            backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::D3d12)),
+            backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::D3d11va)),
+            backend("gpu-b", DecodeMethod::Readback(HardwareBackend::D3d12)),
+            backend("gpu-a", DecodeMethod::Readback(HardwareBackend::Cuda)),
+            backend("gpu-b", DecodeMethod::Readback(HardwareBackend::Qsv)),
             backend("software", DecodeMethod::Software),
         ];
-        let state = AutoDecodeState::new(AutoDecodeOptions::default(), candidates, 0);
-        assert_eq!(state.next_index_after(0), Some(2));
-        assert_eq!(state.next_index_after(2), Some(3));
-        assert_eq!(state.next_index_after(3), None);
+        let mut state = AutoDecodeState::new(AutoDecodeOptions::default(), candidates, 0);
+        // gpu-a is slow: skip gpu-a's D3d11va and jump straight to gpu-b.
+        state.mark_current_device_slow();
+        assert_eq!(state.next_for_low_performance(0), Some(2));
 
-        let readback = AutoDecodeState::new(
-            AutoDecodeOptions::default(),
-            vec![
-                backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
-                backend("gpu-a", DecodeMethod::Readback(HardwareBackend::Vaapi)),
-                backend("gpu-b", DecodeMethod::Readback(HardwareBackend::Vaapi)),
-                backend("software", DecodeMethod::Software),
-            ],
-            1,
-        );
-        assert_eq!(readback.next_index_after(1), Some(2));
+        // If gpu-b's D3d12 fails (not slow), skip gpu-a's Cuda and try gpu-b's Qsv.
+        state.mark_candidate_failed(2);
+        assert_eq!(state.next_for_low_performance(2), Some(4));
 
-        // After an intermediate candidate fails, same-device readback for the
-        // original active GPU must still be skipped.
-        let skipped_after_failure = AutoDecodeState::new(
-            AutoDecodeOptions::default(),
-            vec![
-                backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
-                backend("vdpau", DecodeMethod::Readback(HardwareBackend::Vdpau)),
-                backend("gpu-a", DecodeMethod::Readback(HardwareBackend::Vaapi)),
-                backend("software", DecodeMethod::Software),
-            ],
-            0,
-        );
-        assert_eq!(skipped_after_failure.next_index_after(0), Some(1));
-        assert_eq!(skipped_after_failure.next_index_after(1), Some(3));
-        assert_eq!(skipped_after_failure.next_index_after(3), None);
+        // Now suppose gpu-b's Qsv activates and is ALSO slow:
+        // must not bounce back to gpu-a; go straight to software.
+        state.current = 4;
+        state.mark_current_device_slow();
+        assert_eq!(state.next_for_low_performance(4), Some(5));
 
         // Once already on software, no further switch is attempted.
-        let on_software = AutoDecodeState::new(
-            AutoDecodeOptions::default(),
-            vec![
-                backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
-                backend("software", DecodeMethod::Software),
-            ],
-            1,
-        );
-        assert_eq!(on_software.next_index_after(1), None);
+        state.current = 5;
+        assert_eq!(state.next_for_low_performance(5), None);
+    }
+
+    #[test]
+    fn failure_fallback_tries_same_device_other_methods_first() {
+        let candidates = vec![
+            backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::D3d12)),
+            backend("gpu-a", DecodeMethod::ZeroCopy(HardwareBackend::D3d11va)),
+            backend("gpu-b", DecodeMethod::Readback(HardwareBackend::D3d12)),
+            backend("gpu-a", DecodeMethod::Readback(HardwareBackend::Cuda)),
+            backend("software", DecodeMethod::Software),
+        ];
+        let mut state = AutoDecodeState::new(AutoDecodeOptions::default(), candidates, 0);
+
+        // D3d12 failed on gpu-a -> try D3d11va on gpu-a first.
+        state.mark_current_failed();
+        assert_eq!(state.next_for_failure(), Some(1));
+
+        // D3d11va also failed on gpu-a -> try Cuda on gpu-a next before leaving gpu-a.
+        state.current = 1;
+        state.mark_current_failed();
+        assert_eq!(state.next_for_failure(), Some(3));
+
+        // Cuda also failed on gpu-a -> move to gpu-b.
+        state.current = 3;
+        state.mark_current_failed();
+        assert_eq!(state.next_for_failure(), Some(2));
+
+        // gpu-b also failed -> fall back to CPU software.
+        state.current = 2;
+        state.mark_current_failed();
+        assert_eq!(state.next_for_failure(), Some(4));
     }
 
     #[test]

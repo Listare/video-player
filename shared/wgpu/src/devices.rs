@@ -146,7 +146,7 @@ pub(super) fn can_import(adapter: &wgpu::Adapter, backend: HardwareBackend, code
     match backend {
         HardwareBackend::Vulkan => vulkan::supports_codec(adapter, codec),
         #[cfg(windows)]
-        HardwareBackend::D3d12 => {
+        HardwareBackend::D3d12 | HardwareBackend::D3d11va => {
             adapter.get_info().backend == wgpu::Backend::Dx12
                 && !video::planar_features(adapter).is_empty()
         }
@@ -320,7 +320,8 @@ fn candidates(
         }
         #[cfg(not(target_os = "linux"))]
         {
-            cfg!(windows) && backend == HardwareBackend::D3d12
+            cfg!(windows)
+                && matches!(backend, HardwareBackend::D3d12 | HardwareBackend::D3d11va)
         }
     })
     .into_iter()
@@ -346,6 +347,21 @@ fn candidates(
                         })
                         .or_else(|| renderer_name.map(str::to_owned));
                     result.push(DecodeBackend::with_device(method, None, key, name));
+                    continue;
+                }
+                DecodeMethod::ZeroCopy(HardwareBackend::D3d11va) => {
+                    let matched = renderer_luid
+                        .and_then(|luid| dxgi_adapters.iter().find(|a| a.luid == luid))
+                        .or_else(|| dxgi_adapters.first());
+                    if let Some(adapter) = matched {
+                        let node = std::ffi::CString::new(adapter.index.to_string()).ok();
+                        result.push(DecodeBackend::with_device(
+                            method,
+                            node,
+                            luid_key(adapter.luid),
+                            Some(adapter.name.clone()),
+                        ));
+                    }
                     continue;
                 }
                 DecodeMethod::Readback(

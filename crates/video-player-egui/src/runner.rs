@@ -16,11 +16,7 @@
 
 use std::{
     error::Error,
-    future::Future,
-    pin::pin,
     sync::Arc,
-    task::{Context, Poll, Wake, Waker},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -34,10 +30,8 @@ use winit::{
 };
 
 use crate::{
-    Controls, DecodePath, HookError, InitialState, MediaInput, OverlayColors, Palette,
-    PlaybackState, Player, PlayerRequest, PlayerTheme, SelectionHooks, SourceProvider, Strings,
-    VideoPlayer, playback_backends, preferred_display_adapter, request_render_device,
-    select_player, select_player_with_hooks, surface_adapters, wgpu,
+    Controls, DecodeMethod, InitialState, MediaInput, OverlayColors, Palette, PlaybackState,
+    PlayerRequest, PlayerTheme, SelectionHooks, SourceProvider, VideoPlayer,
 };
 
 /// Dynamic title provider for the built-in runner.
@@ -54,14 +48,20 @@ pub type CustomUi = Box<
 
 /// Configuration for the built-in egui runner.
 pub struct RunnerOptions {
+    /// Initial window title before any title callback runs.
     pub title: String,
+    /// Initial logical window width and height.
     pub size: (u32, u32),
+    /// Playback settings applied on startup. The runner enables autoplay by default.
     pub initial: InitialState,
+    /// Visibility, layout and keyboard bindings for the control bar.
     pub controls: Controls,
+    /// Built-in color scheme used when no palette is supplied.
     pub theme: PlayerTheme,
+    /// Optional replacement for the theme colors.
     pub palette: Option<Palette>,
+    /// Colors and opacity of the video controls.
     pub overlay: OverlayColors,
-    pub strings: Strings,
     /// Optional custom layout/controls callback. When set, it replaces the
     /// default video + control-bar layout.
     pub custom_ui: Option<CustomUi>,
@@ -83,7 +83,6 @@ impl Default for RunnerOptions {
             theme: PlayerTheme::Dark,
             palette: None,
             overlay: OverlayColors::default(),
-            strings: Strings::default(),
             custom_ui: None,
             selection_hooks: None,
             title_provider: None,
@@ -95,9 +94,10 @@ impl Default for RunnerOptions {
 /// Information captured when the runner exits.
 #[derive(Clone, Debug, Default)]
 pub struct RunSummary {
+    /// Number of video frames delivered by the player at shutdown.
     pub frames: u64,
-    pub decode_path: Option<DecodePath>,
-    pub error: Option<HookError>,
+    /// Last observed decode path, if a frame was available.
+    pub decode_path: Option<DecodeMethod>,
 }
 
 /// Open a window and play `request` with the default [`VideoPlayer`] UI.
@@ -120,9 +120,6 @@ pub fn run(
         return Err(error);
     }
     let summary = app.summary.unwrap_or_default();
-    if let Some(error) = summary.error {
-        return Err(error.into());
-    }
     if summary.frames == 0 {
         return Err("no video frames were presented".into());
     }
@@ -140,14 +137,20 @@ struct App {
 
 impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.summary = self.state.take().map(|state| RunSummary {
-            frames: state.frames,
-            decode_path: state.video.info().and_then(|info| {
-                info.last_decoded_frame
-                    .map(|frame| frame.path)
-                    .or(state.decode_path)
-            }),
-            error: state.video.error().cloned(),
+        self.summary = self.state.take().map(|state| {
+            if self.error.is_none()
+                && let Some(error) = state.video.error()
+            {
+                self.error = Some(error.clone().into());
+            }
+            RunSummary {
+                frames: state.frames,
+                decode_path: state.video.info().and_then(|info| {
+                    info.last_decoded_frame
+                        .map(|frame| frame.path)
+                        .or(state.decode_path)
+                }),
+            }
         });
     }
 
@@ -241,6 +244,7 @@ struct State {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    target_format: wgpu::TextureFormat,
     video: VideoPlayer,
     egui_ctx: egui::Context,
     renderer: egui_wgpu::Renderer,
@@ -248,7 +252,7 @@ struct State {
     device: wgpu::Device,
     queue: wgpu::Queue,
     frames: u64,
-    decode_path: Option<DecodePath>,
+    decode_path: Option<DecodeMethod>,
     next_repaint: Option<Instant>,
     custom_ui: Option<CustomUi>,
     title_provider: Option<TitleProvider>,
@@ -275,43 +279,29 @@ fn start(
         )?,
     );
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = playback_backends(request.options);
+    descriptor.backends = request.selection.backends();
     let instance = wgpu::Instance::new(descriptor);
     let surface = instance.create_surface(window.clone())?;
-    let adapters = block_on(surface_adapters(&instance, &surface, request.options))?;
+    let adapters = pollster::block_on(request.selection.surface_adapters(&instance, &surface))?;
     let (adapter, player, device, queue) = if source_provider.is_some() {
         let adapter = adapters
             .first()
             .cloned()
             .ok_or("no GPU adapter can present to this window")?;
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        let (device, queue) = pollster::block_on(
+            request
+                .selection
+                .request_render_device(&adapter, &wgpu::DeviceDescriptor::default()),
+        )?;
         (adapter, None, device, queue)
     } else {
         let input = MediaInput::open_with_options(&request.source, &request.media)?;
         #[cfg(feature = "tracing")]
         tracing::info!(video = ?input.video(), "Probed video stream");
         let descriptor = wgpu::DeviceDescriptor::default();
-        if request.options.auto_decode.is_some() {
-            let adapter = preferred_display_adapter(&adapters)
-                .cloned()
-                .ok_or("no GPU adapter can present to this window")?;
-            let (device, queue) = block_on(request_render_device(
-                &adapter,
-                &descriptor,
-                request.options,
-            ))?;
-            let player = Player::open_input_auto(
-                input,
-                &device,
-                &queue,
-                Some(&adapter),
-                &adapters,
-                request.options,
-            )?;
-            (adapter, Some(player), device, queue)
-        } else {
+        {
             let opened = if let Some(hooks) = selection_hooks.as_mut() {
-                block_on(select_player_with_hooks(
+                pollster::block_on(request.selection.select_player_with_hooks(
                     input,
                     &adapters,
                     &descriptor,
@@ -319,7 +309,7 @@ fn start(
                     hooks.as_mut(),
                 ))?
             } else {
-                block_on(select_player(
+                pollster::block_on(request.selection.select_player(
                     input,
                     &adapters,
                     &descriptor,
@@ -340,9 +330,9 @@ fn start(
             .map(|frame| frame.path)
     });
     let size = window.inner_size();
-    let config = surface
-        .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-        .ok_or("the GPU cannot present to this window")?;
+    let (config, target_format) =
+        crate::surface_config(&surface, &adapter, size.width, size.height)
+            .ok_or("the GPU cannot present to this window")?;
     surface.configure(&device, &config);
 
     let egui_ctx = egui::Context::default();
@@ -360,7 +350,7 @@ fn start(
     egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, window.as_ref(), true);
     let renderer = egui_wgpu::Renderer::new(
         &device,
-        config.format,
+        target_format,
         egui_wgpu::RendererOptions::default(),
     );
 
@@ -373,8 +363,7 @@ fn start(
     let mut builder = builder
         .controls(options.controls.clone())
         .theme(options.theme)
-        .overlay(options.overlay)
-        .strings(options.strings.clone());
+        .overlay(options.overlay);
     if let Some(palette) = options.palette {
         builder = builder.palette(palette);
     }
@@ -384,6 +373,7 @@ fn start(
         window,
         surface,
         config,
+        target_format,
         video,
         egui_ctx,
         egui_state,
@@ -463,8 +453,8 @@ impl State {
                 &mut actions_requested,
             );
         }
+        #[cfg(feature = "tracing")]
         for action in actions_requested {
-            #[cfg(feature = "tracing")]
             tracing::warn!(?action, "egui viewport action is not handled by the runner");
         }
 
@@ -520,9 +510,10 @@ impl State {
             // Timeout, occlusion, and validation failures just skip this frame.
             _ => return Ok(()),
         };
-        let view = texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.target_format),
+            ..Default::default()
+        });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("egui"),
         });
@@ -562,25 +553,5 @@ impl State {
             }
         }
         Ok(())
-    }
-}
-
-fn block_on<T>(operation: impl Future<Output = T>) -> T {
-    struct WakeThread(thread::Thread);
-
-    impl Wake for WakeThread {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let waker = Waker::from(Arc::new(WakeThread(thread::current())));
-    let mut context = Context::from_waker(&waker);
-    let mut operation = pin!(operation);
-    loop {
-        match operation.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => thread::park(),
-        }
     }
 }

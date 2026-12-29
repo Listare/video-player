@@ -2,10 +2,23 @@
 //! error/retry flow.
 //!
 //! ```sh
-//! cargo run --features egui-runner --example refresh_source_egui -- expired.mp4 fresh.mp4
+//! cargo run --features "egui runner" --example refresh_source_egui -- expired.mp4 fresh.mp4
 //! ```
 
-use video_player::egui::{PlayerRequest, SourceProvider, SourceReason, SourceState, runner};
+use anyhow::{Result, anyhow};
+use clap::Parser;
+use std::path::PathBuf;
+use video_player::egui::{PlayerRequest, SourceProvider, SourceResolveReason, SourceState, runner};
+
+#[derive(Parser)]
+struct Cli {
+    /// Initial (possibly expired) media path or URL.
+    #[arg(default_value = "missing.mp4")]
+    expired: PathBuf,
+    /// Fresh media path or URL used after a retry.
+    #[arg(default_value = "NeverGonnaGiveYouUp.mp4")]
+    fresh: PathBuf,
+}
 
 struct TemporaryUrlProvider {
     initial: PlayerRequest,
@@ -14,10 +27,10 @@ struct TemporaryUrlProvider {
 }
 
 impl SourceProvider for TemporaryUrlProvider {
-    fn resolve(&mut self, reason: SourceReason) -> SourceState {
+    fn resolve(&mut self, reason: SourceResolveReason) -> SourceState {
         match reason {
-            SourceReason::Initial => SourceState::Ready(self.initial.clone()),
-            SourceReason::Retry | SourceReason::Reconnect => {
+            SourceResolveReason::Initial => SourceState::Ready(self.initial.clone()),
+            SourceResolveReason::Retry | SourceResolveReason::Reconnect => {
                 if self.retry_pending {
                     self.retry_pending = false;
                     SourceState::Ready(self.fresh.clone())
@@ -34,22 +47,19 @@ impl SourceProvider for TemporaryUrlProvider {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let expired = args.next().unwrap_or_else(|| "missing.mp4".into());
-    let fresh = args
-        .next()
-        .unwrap_or_else(|| "NeverGonnaGiveYouUp.mp4".into());
+fn main() -> Result<()> {
+    let cli = Cli::parse();
     let provider = TemporaryUrlProvider {
-        initial: PlayerRequest::new(expired.clone()),
-        fresh: PlayerRequest::new(fresh),
+        initial: PlayerRequest::new(cli.expired.clone()),
+        fresh: PlayerRequest::new(cli.fresh),
         retry_pending: false,
     };
     let options = runner::RunnerOptions {
         source_provider: Some(Box::new(provider)),
         ..Default::default()
     };
-    let summary = runner::run(PlayerRequest::new(expired), options)?;
+    let summary = runner::run(PlayerRequest::new(cli.expired), options)
+        .map_err(|error| anyhow!("{error}"))?;
     println!("presented {} frames", summary.frames);
     Ok(())
 }

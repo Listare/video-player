@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ash::vk::{self, Handle};
 use wgpu::hal::vulkan::Api;
 
-use video_player_core::{DecodePath, Decoder, Error, FrameInfo, VulkanFrame};
+use video_player_core::backend::VulkanFrame;
+use video_player_core::{DecodeMethod, Decoder, Error, FrameInfo};
 
-use crate::{compat, vulkan};
+use crate::vulkan;
 
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const PARAMS_SIZE: u64 = 48;
@@ -111,61 +112,58 @@ impl Renderer {
         decoder: &mut Decoder,
         info: FrameInfo,
         decode_config: Option<&Arc<vulkan::DecodeConfig>>,
-        require_zero_copy: bool,
-    ) -> Result<(wgpu::Texture, DecodePath), Error> {
+        method: DecodeMethod,
+    ) -> Result<(wgpu::Texture, DecodeMethod), Error> {
         let visible = visible_extent(info)?;
-        let hardware_frame = decoder.vulkan_frame()?;
+
         let limit = self.device.limits().max_texture_dimension_2d;
         if visible.width > limit || visible.height > limit {
             return Err(Error::InvalidFrame);
         }
-        if let Some(frame) = hardware_frame {
-            let target = self.target(visible, true);
-            let config = decode_config.ok_or(Error::Hardware("missing Vulkan decode context"))?;
-            self.render_vulkan(decoder, info, &frame, &target, config)?;
-            return Ok((target, DecodePath::VulkanZeroCopy));
-        }
-
-        #[cfg(target_os = "linux")]
-        match crate::vaapi::Frame::import(&self.device, decoder, info) {
-            Ok(Some(frame)) => {
+        if method.is_zero_copy() {
+            if let Some(config) = decode_config
+                && let Some(frame) = decoder.vulkan_frame()?
+            {
                 let target = self.target(visible, true);
-                let acquire = frame.ownership_barrier(&self.device, true)?;
-                let convert = self
-                    .encode_conversion(info, &frame.texture, 0, &target)
-                    .finish();
-                let release = frame.ownership_barrier(&self.device, false)?;
-                self.submit_and_wait([acquire, convert, release])?;
-                return Ok((target, DecodePath::VaapiZeroCopy));
+                self.render_vulkan(decoder, info, &frame, &target, config)?;
+                return Ok((target, method));
             }
-            Err(error) if require_zero_copy => return Err(error),
-            Err(error) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(%error, "VA-API import unavailable, using readback");
-                let _ = error;
+
+            #[cfg(target_os = "linux")]
+            match crate::vaapi::Frame::import(&self.device, decoder, info) {
+                Ok(Some(frame)) => {
+                    let target = self.target(visible, true);
+                    let acquire = frame.ownership_barrier(&self.device, true)?;
+                    let convert = self
+                        .encode_conversion(info, &frame.texture, 0, &target)
+                        .finish();
+                    let release = frame.ownership_barrier(&self.device, false)?;
+                    self.submit_and_wait([acquire, convert, release])?;
+                    return Ok((target, method));
+                }
+                Err(error) => return Err(error),
+                Ok(None) => {}
             }
-            Ok(None) => {}
-        }
 
-        #[cfg(windows)]
-        if let Some(frame) = crate::d3d12::Frame::import(&self.device, decoder, info) {
-            let target = self.target(visible, true);
-            let mut encoder = self.encode_conversion(info, &frame.texture, frame.layer, &target);
-            // Return the layer to COMMON before FFmpeg can use it again as a reference.
-            encoder.transition_resources(
-                std::iter::empty(),
-                [wgpu::TextureTransition {
-                    texture: &frame.texture,
-                    selector: None,
-                    state: wgpu::TextureUses::PRESENT,
-                }]
-                .into_iter(),
-            );
-            self.submit_and_wait([encoder.finish()])?;
-            return Ok((target, DecodePath::D3d12ZeroCopy));
-        }
+            #[cfg(windows)]
+            if let Some(frame) = crate::d3d12::Frame::import(&self.device, decoder, info) {
+                let target = self.target(visible, true);
+                let mut encoder =
+                    self.encode_conversion(info, &frame.texture, frame.layer, &target);
+                // Return the layer to COMMON before FFmpeg can use it again as a reference.
+                encoder.transition_resources(
+                    std::iter::empty(),
+                    [wgpu::TextureTransition {
+                        texture: &frame.texture,
+                        selector: None,
+                        state: wgpu::TextureUses::PRESENT,
+                    }]
+                    .into_iter(),
+                );
+                self.submit_and_wait([encoder.finish()])?;
+                return Ok((target, method));
+            }
 
-        if require_zero_copy {
             return Err(Error::Hardware(
                 "the decoded frame cannot be sampled without readback",
             ));
@@ -179,16 +177,12 @@ impl Renderer {
             .and_then(|size| size.checked_add(64))
             .ok_or(Error::InvalidFrame)?;
         self.rgba.resize(size, 0);
-        let path = match decoder.rgba(
-            &mut self.rgba,
-            padded_stride as i32,
-            visible.width as i32,
-            visible.height as i32,
-        )? {
-            1 => DecodePath::VaapiReadback,
-            2 => DecodePath::D3d12Readback,
-            _ => DecodePath::SoftwareUpload,
-        };
+        decoder.output(video_player_core::VideoTarget::Rgba {
+            pixels: &mut self.rgba,
+            stride: padded_stride as i32,
+            width: visible.width as i32,
+            height: visible.height as i32,
+        })?;
         self.queue.write_texture(
             target.as_image_copy(),
             &self.rgba,
@@ -199,7 +193,7 @@ impl Renderer {
             },
             visible,
         );
-        Ok((target, path))
+        Ok((target, method))
     }
 
     fn target(&self, size: wgpu::Extent3d, hardware: bool) -> wgpu::Texture {
@@ -307,12 +301,18 @@ impl Renderer {
         };
         drop(hal);
         let texture = unsafe {
-            compat::create_texture_from_hal::<Api>(
-                &self.device,
-                texture,
-                &desc,
-                wgpu::TextureUses::RESOURCE,
-            )
+            #[cfg(wgpu_27)]
+            {
+                self.device.create_texture_from_hal::<Api>(texture, &desc)
+            }
+            #[cfg(wgpu_30)]
+            {
+                self.device.create_texture_from_hal::<Api>(
+                    texture,
+                    &desc,
+                    wgpu::TextureUses::RESOURCE,
+                )
+            }
         };
         let encoder = self.encode_conversion(info, &texture, 0, target);
         self.queue.submit([encoder.finish()]);

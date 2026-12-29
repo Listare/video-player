@@ -15,19 +15,17 @@ use iced_widget::{
     text, tooltip,
 };
 use video_player_wgpu_27::{
-    Error, HookError, InputOptions, MediaInput, PlaybackInfo, PlaybackStatus, Player,
-    PlayerOptions, PlayerRequest, SourceProvider, SourceReason, SourceState, VideoStreamInfo, wgpu,
+    Error, HookError, InputOptions, MediaInput, PlaybackInfo, Player, PlayerOptions, PlayerRequest,
+    SourceProvider, SourceResolveReason, SourceState, VideoStreamInfo,
 };
 
-use crate::{
-    config::{
-        self, ControlPosition, Controls, InitialState, KeyCode, Keymap, OverlayColors, Palette,
-        PlaybackEvent, PlaybackState, PlaybackStatusKind, PlayerAction, PlayerTheme,
-        ShortcutAction, Speed, Strings, VolumeStyle, format_time, palette,
-    },
-    control::{PlaybackBackend, PlaybackController},
-    icons::Icon,
-    widget::VideoWidget,
+use unic_langid::LanguageIdentifier;
+
+use crate::widget::VideoWidget;
+use video_player_ui::{
+    self as config, ControlPosition, Controls, Icon, InitialState, KeyCode, Keymap, Localizer,
+    OverlayColors, Palette, PlaybackEvent, PlaybackState, PlaybackStatusKind, PlayerAction,
+    PlayerTheme, ShortcutAction, Speed, VolumeStyle, control::PlaybackController, format_time,
 };
 
 static SPEED_OPTIONS: [Speed; 9] = Speed::ALL;
@@ -39,7 +37,9 @@ type StatsProvider = Box<dyn Fn(&PlaybackState, &PlaybackInfo, &VideoStreamInfo)
 pub enum VideoMessage {
     /// Drive decoding and grab a freshly delivered frame.
     Tick,
+    /// Toggle playback, or replay after reaching the end.
     PlayPause,
+    /// Seek to the beginning.
     Restart,
     /// Seek to a position in seconds.
     Seek(f32),
@@ -49,16 +49,23 @@ pub enum VideoMessage {
     SeekCommit,
     /// Seek relative to the current position by a number of seconds.
     SeekRelative(i64),
+    /// Set the volume on the 0.0 through 1.0 scale.
     SetVolume(f32),
+    /// Add a signed amount to the current volume.
     AdjustVolume(f32),
+    /// Mute audio or restore the previous volume.
     ToggleMute,
+    /// Set the playback rate relative to normal speed.
     SetSpeed(f32),
     /// Step to the next or previous preset speed.
     SpeedStep(bool),
+    /// Ask the host application to toggle fullscreen for its window.
     ToggleFullscreen,
+    /// Toggle the playback statistics overlay.
     ToggleStats,
     /// Show or hide the popup volume panel.
     VolumePopup(bool),
+    /// Retry the failed source.
     Retry,
     /// A high-level player action emitted by controls or custom actions.
     Action(PlayerAction),
@@ -68,18 +75,18 @@ pub enum VideoMessage {
 
 /// A custom button rendered in the built-in control bar.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CustomControl {
-    pub icon: Icon,
-    pub label: String,
-    pub command: u32,
+struct CustomControl {
+    icon: Icon,
+    label: String,
+    command: u32,
 }
 
 /// A custom button that emits a shared [`PlayerAction`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct ActionControl {
-    pub icon: Icon,
-    pub label: String,
-    pub action: PlayerAction,
+struct ActionControl {
+    icon: Icon,
+    label: String,
+    action: PlayerAction,
 }
 
 #[derive(Clone)]
@@ -94,13 +101,14 @@ pub struct VideoPlayerBuilder {
     source: Option<PathBuf>,
     media: InputOptions,
     options: PlayerOptions,
+    selection: crate::SelectionOptions,
     device: Option<(wgpu::Device, wgpu::Queue)>,
     initial: InitialState,
     controls: Controls,
     theme: PlayerTheme,
     palette: Option<Palette>,
     overlay: OverlayColors,
-    strings: Strings,
+    language: Option<LanguageIdentifier>,
     custom_controls: Vec<CustomControl>,
     custom_actions: Vec<ActionControl>,
     retry_source: Option<PlayerRequest>,
@@ -115,13 +123,14 @@ impl Default for VideoPlayerBuilder {
             source: None,
             media: InputOptions::default(),
             options: PlayerOptions::default(),
+            selection: Default::default(),
             device: None,
             initial: InitialState::default(),
             controls: Controls::default(),
             theme: PlayerTheme::Dark,
             palette: None,
             overlay: OverlayColors::default(),
-            strings: Strings::default(),
+            language: None,
             custom_controls: Vec::new(),
             custom_actions: Vec::new(),
             retry_source: None,
@@ -151,13 +160,21 @@ impl VideoPlayerBuilder {
         self
     }
 
+    /// Set FFmpeg options for opening the configured source.
     pub fn media(mut self, media: InputOptions) -> Self {
         self.media = media;
         self
     }
 
+    /// Choose audio and buffering settings when opening a source.
     pub fn options(mut self, options: PlayerOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Filter automatic decoder candidates when opening a source.
+    pub fn selection(mut self, selection: crate::SelectionOptions) -> Self {
+        self.selection = selection;
         self
     }
 
@@ -168,38 +185,45 @@ impl VideoPlayerBuilder {
         self
     }
 
+    /// Set startup playback, volume, speed and seek preferences.
     pub fn initial_state(mut self, state: InitialState) -> Self {
         self.initial = state;
         self
     }
 
+    /// Choose whether playback starts as soon as the source opens.
     pub fn autoplay(mut self, autoplay: bool) -> Self {
         self.initial.playing = autoplay;
         self
     }
 
+    /// Configure the built-in controls and shortcuts.
     pub fn controls(mut self, controls: Controls) -> Self {
         self.controls = controls;
         self
     }
 
+    /// Choose a built-in theme for the player.
     pub fn theme(mut self, theme: PlayerTheme) -> Self {
         self.theme = theme;
         self
     }
 
+    /// Override the colors supplied by the built-in theme.
     pub fn palette(mut self, palette: Palette) -> Self {
         self.palette = Some(palette);
         self
     }
 
+    /// Customize the colors and opacity of the control bar.
     pub fn overlay(mut self, overlay: OverlayColors) -> Self {
         self.overlay = overlay;
         self
     }
 
-    pub fn strings(mut self, strings: Strings) -> Self {
-        self.strings = strings;
+    /// Use the given language for built-in UI text instead of the system language.
+    pub fn language(mut self, language: LanguageIdentifier) -> Self {
+        self.language = Some(language);
         self
     }
 
@@ -210,6 +234,7 @@ impl VideoPlayerBuilder {
         self
     }
 
+    /// Add a button that sends [VideoMessage::Custom] with the supplied command ID.
     pub fn custom_control(mut self, icon: Icon, label: impl Into<String>, command: u32) -> Self {
         self.custom_controls.push(CustomControl {
             icon,
@@ -243,6 +268,7 @@ impl VideoPlayerBuilder {
         self
     }
 
+    /// Validate the initial settings and create the player component.
     pub fn build(self) -> Result<VideoPlayer, Error> {
         self.initial.validate().map_err(Error::Configuration)?;
         let widget = VideoWidget::default();
@@ -256,7 +282,8 @@ impl VideoPlayerBuilder {
         } else if let Some(path) = self.source {
             let request = PlayerRequest::new(path)
                 .media(self.media)
-                .options(self.options);
+                .options(self.options)
+                .selection(self.selection);
             let config = SourceConfig {
                 request,
                 device: self.device,
@@ -264,7 +291,12 @@ impl VideoPlayerBuilder {
             if let Some((device, queue)) = config.device.clone() {
                 let input =
                     MediaInput::open_with_options(&config.request.source, &config.request.media)?;
-                let opened = open_input_on_target(input, &device, &queue, config.request.options)?;
+                let opened = config.request.selection.select_on_device(
+                    input,
+                    &device,
+                    &queue,
+                    config.request.options,
+                )?;
                 widget.bind_device(opened.device(), opened.queue());
                 player = Some(opened);
             }
@@ -286,6 +318,7 @@ impl VideoPlayerBuilder {
         if let Some(player) = &mut player {
             controller.apply_initial(player, &self.initial)?;
         }
+        let localizer = Localizer::new(self.language);
 
         Ok(VideoPlayer {
             widget,
@@ -295,88 +328,20 @@ impl VideoPlayerBuilder {
             initial: self.initial,
             controls: self.controls,
             theme: self.theme,
-            palette: self.palette.unwrap_or_else(|| *palette(self.theme)),
+            palette: self.palette.unwrap_or_else(|| *self.theme.palette()),
             overlay: self.overlay,
-            strings: self.strings,
+            localizer,
             custom_controls: self.custom_controls,
             custom_actions: self.custom_actions,
             stats_provider: self.stats_provider,
             source_provider: self.source_provider,
             provider_pending: false,
-            provider_reason: SourceReason::Initial,
+            provider_reason: SourceResolveReason::Initial,
             provider_initialized: false,
             show_stats: false,
             volume_popup: false,
             fullscreen: false,
         })
-    }
-}
-
-impl PlaybackBackend for Player {
-    type Error = Error;
-
-    fn play(&mut self) {
-        Player::play(self);
-    }
-
-    fn pause(&mut self) {
-        Player::pause(self);
-    }
-
-    fn is_playing(&self) -> bool {
-        Player::is_playing(self)
-    }
-
-    fn is_finished(&self) -> bool {
-        Player::is_finished(self)
-    }
-
-    fn is_seeking(&self) -> bool {
-        Player::is_seeking(self)
-    }
-
-    fn position(&self) -> Duration {
-        Player::position(self)
-    }
-
-    fn duration(&self) -> Option<Duration> {
-        Player::duration(self)
-    }
-
-    fn speed(&self) -> f32 {
-        Player::speed(self)
-    }
-
-    fn set_speed(&mut self, speed: f32) -> Result<(), Self::Error> {
-        Player::set_speed(self, speed)
-    }
-
-    fn volume(&self) -> f32 {
-        Player::volume(self)
-    }
-
-    fn set_volume(&mut self, volume: f32) -> Result<(), Self::Error> {
-        Player::set_volume(self, volume)
-    }
-
-    fn seek(&mut self, position: Duration) -> Result<(), Self::Error> {
-        Player::seek(self, position)
-    }
-
-    fn status_kind(&self) -> PlaybackStatusKind {
-        status_kind(Player::status(self))
-    }
-
-    fn video_buffered(&self) -> Duration {
-        Player::playback_info(self).video_buffered
-    }
-
-    fn audio_buffered(&self) -> Option<Duration> {
-        Player::playback_info(self).audio_buffered
-    }
-
-    fn delivered_video_frames(&self) -> u64 {
-        Player::playback_info(self).delivered_video_frames
     }
 }
 
@@ -393,13 +358,13 @@ pub struct VideoPlayer {
     theme: PlayerTheme,
     palette: Palette,
     overlay: OverlayColors,
-    strings: Strings,
+    localizer: Localizer,
     custom_controls: Vec<CustomControl>,
     custom_actions: Vec<ActionControl>,
     stats_provider: Option<StatsProvider>,
     source_provider: Option<Box<dyn SourceProvider>>,
     provider_pending: bool,
-    provider_reason: SourceReason,
+    provider_reason: SourceResolveReason,
     provider_initialized: bool,
     show_stats: bool,
     volume_popup: bool,
@@ -407,6 +372,7 @@ pub struct VideoPlayer {
 }
 
 impl VideoPlayer {
+    /// Start configuring a player with default controls.
     pub fn builder() -> VideoPlayerBuilder {
         VideoPlayerBuilder::default()
     }
@@ -416,50 +382,49 @@ impl VideoPlayer {
         Self::builder().player(player).build()
     }
 
+    /// Borrow the underlying player if the source is open.
     pub fn player(&self) -> Option<&Player> {
         self.player.as_ref()
     }
 
+    /// Mutably borrow the underlying player when available.
     pub fn player_mut(&mut self) -> Option<&mut Player> {
         self.player.as_mut()
     }
 
+    /// Borrow the control bar configuration.
     pub fn controls(&self) -> &Controls {
         &self.controls
     }
 
+    /// Edit the control bar and keyboard bindings for subsequent draws.
     pub fn controls_mut(&mut self) -> &mut Controls {
         &mut self.controls
     }
 
-    pub fn strings(&self) -> &Strings {
-        &self.strings
-    }
-
+    /// The selected built-in theme, independent of any custom palette.
     pub fn theme(&self) -> PlayerTheme {
         self.theme
     }
 
+    /// Whether an open player has a running playback clock.
     pub fn is_playing(&self) -> bool {
-        self.player
-            .as_ref()
-            .is_some_and(PlaybackBackend::is_playing)
+        self.player.as_ref().is_some_and(Player::is_playing)
     }
 
+    /// Whether the open player has reached the end and drained its buffers.
     pub fn is_finished(&self) -> bool {
+        self.player.as_ref().is_some_and(Player::is_finished)
+    }
+
+    /// Read the UI playback state, or None before a player is available.
+    pub fn status(&self) -> Option<PlaybackStatusKind> {
         self.player
             .as_ref()
-            .is_some_and(PlaybackBackend::is_finished)
+            .map(|player| PlaybackStatusKind::from(player.status()))
     }
 
-    pub fn status(&self) -> Option<PlaybackStatusKind> {
-        self.player.as_ref().map(|player| player.status_kind())
-    }
-
-    pub fn strings_mut(&mut self) -> &mut Strings {
-        &mut self.strings
-    }
-
+    /// Whether the control bar considers audio muted.
     pub fn muted(&self) -> bool {
         self.controller.muted()
     }
@@ -491,10 +456,12 @@ impl VideoPlayer {
         }
     }
 
+    /// Borrow the current error, if any, without clearing it.
     pub fn error(&self) -> Option<&HookError> {
         self.controller.error()
     }
 
+    /// Read playback and buffering statistics once the source is open.
     pub fn info(&self) -> Option<PlaybackInfo> {
         self.player.as_ref().map(Player::playback_info)
     }
@@ -516,12 +483,14 @@ impl VideoPlayer {
         self.widget.gpu()
     }
 
+    /// Start or resume an open player. Has no effect while the source is pending.
     pub fn play(&mut self) {
         if let Some(player) = &mut self.player {
             self.controller.play(player);
         }
     }
 
+    /// Pause an open player without clearing its buffers.
     pub fn pause(&mut self) {
         if let Some(player) = &mut self.player {
             self.controller.pause(player);
@@ -538,46 +507,55 @@ impl VideoPlayer {
         Ok((controller, player))
     }
 
+    /// Pause or resume playback, restarting from zero if playback has ended.
     pub fn toggle_play(&mut self) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.toggle_play(player)
     }
 
+    /// Seek to the beginning while preserving the play or pause state.
     pub fn restart(&mut self) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.restart(player)
     }
 
+    /// Seek to an absolute position in media time.
     pub fn seek(&mut self, position: Duration) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.seek(player, position)
     }
 
+    /// Seek by a signed number of seconds, stopping at the start or end of the media.
     pub fn seek_by(&mut self, seconds: i64) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.seek_relative(player, seconds)
     }
 
+    /// Set the UI volume. Finite values are clamped to 0.0 through 1.0.
     pub fn set_volume(&mut self, volume: f32) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.set_volume(player, volume)
     }
 
+    /// Mute audio or restore the volume remembered before muting.
     pub fn set_muted(&mut self, muted: bool) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.set_muted(player, muted)
     }
 
+    /// Switch between muted and audible playback.
     pub fn toggle_mute(&mut self) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.toggle_mute(player)
     }
 
+    /// Set the playback multiplier from 0.25 through 4.0. Audio pitch follows the rate.
     pub fn set_speed(&mut self, speed: f32) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.set_speed(player, speed)
     }
 
+    /// Select the next faster preset if true, or the next slower preset if false.
     pub fn step_speed(&mut self, faster: bool) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.step_speed(player, faster)
@@ -596,7 +574,7 @@ impl VideoPlayer {
         self.try_open()
     }
 
-    fn begin_provider_refresh(&mut self, reason: SourceReason) -> Result<(), Error> {
+    fn begin_provider_refresh(&mut self, reason: SourceResolveReason) -> Result<(), Error> {
         if self.provider_pending {
             return Ok(());
         }
@@ -613,7 +591,10 @@ impl VideoPlayer {
         self.volume_popup = false;
         self.provider_pending = true;
         self.provider_reason = reason;
-        if matches!(reason, SourceReason::Retry | SourceReason::Reconnect) {
+        if matches!(
+            reason,
+            SourceResolveReason::Retry | SourceResolveReason::Reconnect
+        ) {
             self.controller.push_event(PlaybackEvent::RetryRequested);
         }
         self.controller
@@ -636,9 +617,11 @@ impl VideoPlayer {
                 self.controller.push_event(PlaybackEvent::SourceChanged);
                 let events = self.controller.take_events();
                 let input = MediaInput::open_with_options(&request.source, &request.media);
-                let mut player = match input
-                    .and_then(|input| open_input_on_target(input, device, queue, request.options))
-                {
+                let mut player = match input.and_then(|input| {
+                    request
+                        .selection
+                        .select_on_device(input, device, queue, request.options)
+                }) {
                     Ok(player) => player,
                     Err(error) => {
                         for event in events {
@@ -682,10 +665,10 @@ impl VideoPlayer {
     }
 
     /// Retry opening the current source. When a [`SourceProvider`] is
-    /// configured, this resolves a fresh request with `SourceReason::Retry`.
+    /// configured, this resolves a fresh request with `SourceResolveReason::Retry`.
     pub fn retry(&mut self) -> Result<(), Error> {
         if self.source_provider.is_some() {
-            return self.begin_provider_refresh(SourceReason::Retry);
+            return self.begin_provider_refresh(SourceResolveReason::Retry);
         }
         self.retry_static()
     }
@@ -699,7 +682,7 @@ impl VideoPlayer {
     /// error flow. Falls back to retrying the static source.
     pub fn refresh_source(&mut self) -> Result<(), Error> {
         if self.source_provider.is_some() {
-            return self.begin_provider_refresh(SourceReason::Retry);
+            return self.begin_provider_refresh(SourceResolveReason::Retry);
         }
         self.retry_static()
     }
@@ -887,7 +870,7 @@ impl VideoPlayer {
     {
         let pal = self.palette;
         let overlay = self.overlay;
-        let strings = self.strings.clone();
+        let localizer = self.localizer.clone();
         let video: Element<'_, VideoMessage, iced_widget::Theme, R> =
             self.widget.view(width, height).into();
         let error = self.controller.error().cloned();
@@ -905,13 +888,12 @@ impl VideoPlayer {
         };
 
         if let Some(error) = error {
-            let strings = strings.clone();
             let mut content: Column<'_, VideoMessage, iced_widget::Theme, R> = Column::new()
                 .spacing(8)
                 .align_x(alignment::Horizontal::Center);
             content = content
                 .push(
-                    text(strings.error_title.clone())
+                    text(localizer.text("error_title"))
                         .size(20)
                         .color(color(overlay.text)),
                 )
@@ -919,7 +901,7 @@ impl VideoPlayer {
             if self.source.is_some() || self.source_provider.is_some() {
                 content = content.push(
                     button(
-                        text(strings.retry.clone())
+                        text(localizer.text("retry"))
                             .size(14)
                             .color(color(pal.on_accent)),
                     )
@@ -938,22 +920,21 @@ impl VideoPlayer {
                     .style(move |_| container::Style::default().background(color(pal.video))),
             );
         } else if self.provider_pending {
-            base = base.push(centered_text(&strings.refreshing_source, overlay));
+            base = base.push(centered_text(&localizer.text("refreshing_source"), overlay));
         } else if let Some(state) = self.state() {
             let info = self.player.as_ref().map(Player::playback_info);
             if info.is_some_and(|info| info.delivered_video_frames == 0) {
                 let message = if state.status == PlaybackStatusKind::Buffering {
-                    &strings.buffering
+                    localizer.text("buffering")
                 } else {
-                    &strings.opening
+                    localizer.text("opening")
                 };
-                base = base.push(centered_text(message, overlay));
+                base = base.push(centered_text(&message, overlay));
             } else if state.finished {
-                let strings = strings.clone();
                 let content: Element<'_, VideoMessage, iced_widget::Theme, R> =
                     iced_widget::column![
                         button(
-                            text(strings.replay.clone())
+                            text(localizer.text("replay"))
                                 .size(14)
                                 .color(color(pal.on_accent))
                         )
@@ -971,13 +952,13 @@ impl VideoPlayer {
                         .align_y(alignment::Vertical::Center),
                 );
             } else if state.status == PlaybackStatusKind::Buffering {
-                base = base.push(centered_text(&strings.buffering, overlay));
+                base = base.push(centered_text(&localizer.text("buffering"), overlay));
             }
             if self.show_stats && self.controls.stats {
-                base = base.push(self.stats_overlay(overlay, &strings));
+                base = base.push(self.stats_overlay(overlay, &localizer));
             }
         } else if error.is_none() {
-            base = base.push(centered_text(&strings.opening, overlay));
+            base = base.push(centered_text(&localizer.text("opening"), overlay));
         }
 
         if self.controls.enabled && self.player.is_some() && self.controller.error().is_none() {
@@ -987,7 +968,7 @@ impl VideoPlayer {
                 iced_widget::responsive(move |size| {
                     let compact = size.width < compact_width;
                     let scale = self.controls.scale;
-                    let bar = container(self.controls_bar(pal, overlay, &strings, compact))
+                    let bar = container(self.controls_bar(pal, overlay, &localizer, compact))
                         .padding([4.0 * scale, 6.0 * scale])
                         .width(Length::Fill)
                         .style(move |_| {
@@ -1024,7 +1005,7 @@ impl VideoPlayer {
         &self,
         pal: Palette,
         overlay: OverlayColors,
-        strings: &Strings,
+        localizer: &Localizer,
         compact: bool,
     ) -> Element<'_, VideoMessage, iced_widget::Theme, R>
     where
@@ -1107,15 +1088,15 @@ impl VideoPlayer {
 
         if self.controls.play_pause {
             let (icon, label) = if state.finished {
-                (Icon::Play, &strings.replay)
+                (Icon::Play, localizer.text("replay"))
             } else if player.is_playing() {
-                (Icon::Pause, &strings.pause)
+                (Icon::Pause, localizer.text("pause"))
             } else {
-                (Icon::Play, &strings.play)
+                (Icon::Play, localizer.text("play"))
             };
             bar = bar.push(overlay_control(
                 icon,
-                label,
+                &label,
                 Some(VideoMessage::PlayPause),
                 overlay,
                 scale,
@@ -1124,7 +1105,7 @@ impl VideoPlayer {
         if self.controls.restart && !compact {
             bar = bar.push(overlay_control(
                 Icon::RefreshCw,
-                &strings.restart,
+                &localizer.text("restart"),
                 Some(VideoMessage::Restart),
                 overlay,
                 scale,
@@ -1133,15 +1114,15 @@ impl VideoPlayer {
         if self.controls.volume {
             let muted = self.muted() || player.volume() <= 0.0;
             let (icon, label) = if muted {
-                (Icon::VolumeX, &strings.unmute)
+                (Icon::VolumeX, localizer.text("unmute"))
             } else {
-                (Icon::Volume2, &strings.mute)
+                (Icon::Volume2, localizer.text("mute"))
             };
             let mut group: Row<'_, VideoMessage, iced_widget::Theme, R> =
                 Row::new().spacing(4).align_y(alignment::Vertical::Center);
             group = group.push(overlay_control(
                 icon,
-                label,
+                &label,
                 Some(VideoMessage::ToggleMute),
                 overlay,
                 scale,
@@ -1224,7 +1205,7 @@ impl VideoPlayer {
         if self.controls.picture_in_picture {
             bar = bar.push(overlay_control(
                 Icon::PictureInPicture2,
-                &strings.picture_in_picture,
+                &localizer.text("picture_in_picture"),
                 Some(VideoMessage::Action(PlayerAction::TogglePictureInPicture)),
                 overlay,
                 scale,
@@ -1232,13 +1213,13 @@ impl VideoPlayer {
         }
         if self.controls.fullscreen {
             let (icon, label) = if self.fullscreen {
-                (Icon::Minimize, &strings.exit_fullscreen)
+                (Icon::Minimize, localizer.text("exit_fullscreen"))
             } else {
-                (Icon::Maximize, &strings.fullscreen)
+                (Icon::Maximize, localizer.text("fullscreen"))
             };
             bar = bar.push(overlay_control(
                 icon,
-                label,
+                &label,
                 Some(VideoMessage::ToggleFullscreen),
                 overlay,
                 scale,
@@ -1247,7 +1228,7 @@ impl VideoPlayer {
         if self.controls.stats {
             bar = bar.push(overlay_control(
                 Icon::BarChart3,
-                &strings.stats,
+                &localizer.text("stats"),
                 Some(VideoMessage::ToggleStats),
                 overlay,
                 scale,
@@ -1267,7 +1248,7 @@ impl VideoPlayer {
         }
         if self.controls.status && !compact {
             bar = bar.push(
-                text(status_text(state.status, strings).to_owned())
+                text(localizer.status_text(state.status))
                     .size(12.0 * scale)
                     .color(color(overlay.dim)),
             );
@@ -1286,7 +1267,7 @@ impl VideoPlayer {
     fn stats_overlay<'a, R>(
         &self,
         overlay: OverlayColors,
-        strings: &Strings,
+        localizer: &Localizer,
     ) -> Element<'a, VideoMessage, iced_widget::Theme, R>
     where
         R: iced_widget::core::Renderer + iced_widget::core::text::Renderer + 'static,
@@ -1300,8 +1281,8 @@ impl VideoPlayer {
         let video = player.video_info().clone();
         let mut lines = vec![format!(
             "{}  {}",
-            strings.stats,
-            status_text(state.status, strings)
+            localizer.text("stats"),
+            localizer.status_text(state.status)
         )];
         let total = state
             .duration
@@ -1374,9 +1355,9 @@ impl VideoPlayer {
         if self.source_provider.is_some() {
             if !self.provider_pending {
                 self.provider_reason = if self.provider_initialized {
-                    SourceReason::Retry
+                    SourceResolveReason::Retry
                 } else {
-                    SourceReason::Initial
+                    SourceResolveReason::Initial
                 };
                 self.provider_pending = true;
                 self.controller
@@ -1388,9 +1369,14 @@ impl VideoPlayer {
             return Ok(());
         };
         let input = MediaInput::open_with_options(&source.request.source, &source.request.media);
-        match input
-            .and_then(|input| open_input_on_target(input, &device, &queue, source.request.options))
-        {
+        match input.and_then(|input| {
+            source.request.selection.select_on_device(
+                input,
+                &device,
+                &queue,
+                source.request.options,
+            )
+        }) {
             Ok(mut player) => {
                 let events = self.controller.take_events();
                 let mut controller = PlaybackController::new();
@@ -1427,24 +1413,11 @@ impl VideoPlayer {
         if player.is_finished() {
             player.pause();
         }
-        let status = status_kind(player.status());
+        let status = PlaybackStatusKind::from(player.status());
         let finished = player.is_finished();
         let delivered = player.playback_info().delivered_video_frames;
         self.controller.sync_events(status, finished, delivered);
         Ok(())
-    }
-}
-
-fn open_input_on_target(
-    input: MediaInput,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    options: PlayerOptions,
-) -> Result<Player, Error> {
-    if options.auto_decode.is_some() {
-        Player::open_input_auto_on_device(input, device, queue, options)
-    } else {
-        Player::open_input_on_device(input, device, queue, options)
     }
 }
 
@@ -1473,29 +1446,6 @@ where
         .align_x(alignment::Horizontal::Center)
         .align_y(alignment::Vertical::Center)
         .into()
-}
-
-fn status_kind(status: PlaybackStatus) -> PlaybackStatusKind {
-    match status {
-        PlaybackStatus::Paused => PlaybackStatusKind::Paused,
-        PlaybackStatus::Buffering => PlaybackStatusKind::Buffering,
-        PlaybackStatus::Playing => PlaybackStatusKind::Playing,
-        PlaybackStatus::Seeking => PlaybackStatusKind::Seeking,
-        PlaybackStatus::Finished => PlaybackStatusKind::Finished,
-        PlaybackStatus::Failed => PlaybackStatusKind::Failed,
-        _ => PlaybackStatusKind::Paused,
-    }
-}
-
-fn status_text(status: PlaybackStatusKind, strings: &Strings) -> &str {
-    match status {
-        PlaybackStatusKind::Paused => &strings.status_paused,
-        PlaybackStatusKind::Buffering => &strings.status_buffering,
-        PlaybackStatusKind::Playing => &strings.status_playing,
-        PlaybackStatusKind::Seeking => &strings.status_seeking,
-        PlaybackStatusKind::Finished => &strings.status_finished,
-        PlaybackStatusKind::Failed => &strings.status_failed,
-    }
 }
 
 fn iced_key_code(key: &Key) -> Option<KeyCode> {

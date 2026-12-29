@@ -2,12 +2,12 @@
 //!
 //! egui's default fonts only cover Latin/Cyrillic. The bundled control labels
 //! and tooltips are localized (including Chinese), so this module installs a
-//! lazy [`egui::FontProvider`] that loads a system CJK font only when a missing
+//! lazy `egui::FontProvider` that loads a system CJK font only when a missing
 //! glyph is actually requested. Existing application fonts are left untouched.
 
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, OnceLock},
 };
 
@@ -38,7 +38,11 @@ pub fn install_cjk_font_provider(ctx: &egui::Context) {
 /// Add a specific font as the lowest-priority fallback for both proportional
 /// and monospace text, preserving all existing fonts.
 pub fn install_fallback_font(ctx: &egui::Context, name: &str, data: FontData) {
-    ctx.add_font(FontInsert::new(
+    ctx.add_font(fallback(name, data));
+}
+
+fn fallback(name: &str, data: FontData) -> FontInsert {
+    FontInsert::new(
         name,
         data,
         vec![
@@ -51,7 +55,7 @@ pub fn install_fallback_font(ctx: &egui::Context, name: &str, data: FontData) {
                 priority: FontPriority::Lowest,
             },
         ],
-    ));
+    )
 }
 
 /// Make sure the built-in CJK fallback provider is registered. Used by the
@@ -63,22 +67,60 @@ pub(crate) fn ensure_cjk_font_provider(ctx: &egui::Context) {
 /// Locate a system CJK font file. `VIDEO_PLAYER_CJK_FONT` can override the
 /// discovery with an explicit `.ttf`/`.otf`/`.ttc`/`.otc` path.
 pub fn system_cjk_font_path() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("VIDEO_PLAYER_CJK_FONT").map(PathBuf::from)
-        && is_font_file(&path)
-    {
-        return Some(path);
-    }
-
-    let mut best: Option<(u8, u64, PathBuf)> = None;
-    for dir in candidate_dirs() {
-        collect_fonts(&dir, 0, &mut best);
-    }
-    best.map(|(_, _, path)| path)
+    SystemCjkFontProvider::default()
+        .find('中')
+        .map(|(path, _)| path)
 }
 
 #[derive(Default)]
 struct SystemCjkFontProvider {
-    font: OnceLock<Option<FontInsert>>,
+    preferred: OnceLock<fontdb::Database>,
+    system: OnceLock<fontdb::Database>,
+}
+
+impl SystemCjkFontProvider {
+    // Discover fonts lazily. A missing glyph in one font must not prevent
+    // another script from resolving to a different face in the same context.
+    fn find(&self, character: char) -> Option<(PathBuf, u32)> {
+        let preferred = self.preferred.get_or_init(|| {
+            let mut db = fontdb::Database::new();
+            if let Some(path) = env::var_os("VIDEO_PLAYER_CJK_FONT") {
+                let _ = db.load_font_file(path);
+            }
+            db
+        });
+        matching_face(preferred, character).or_else(|| {
+            let system = self.system.get_or_init(|| {
+                let mut db = fontdb::Database::new();
+                db.load_system_fonts();
+                db
+            });
+            matching_face(system, character)
+        })
+    }
+}
+
+fn matching_face(db: &fontdb::Database, character: char) -> Option<(PathBuf, u32)> {
+    let mut faces: Vec<_> = db.faces().collect();
+    faces.sort_by_key(|face| {
+        (
+            face.style != fontdb::Style::Normal,
+            face.weight.0.abs_diff(fontdb::Weight::NORMAL.0),
+            face.monospaced,
+            !face.families.iter().any(|(name, _)| name.ends_with(" SC")),
+        )
+    });
+    faces.into_iter().find_map(|face| {
+        let fontdb::Source::File(path) = &face.source else {
+            return None;
+        };
+        db.with_face_data(face.id, |data, index| {
+            ttf_parser::Face::parse(data, index)
+                .ok()?
+                .glyph_index(character)
+        })??;
+        Some((path.clone(), face.index))
+    })
 }
 
 impl FontProvider for SystemCjkFontProvider {
@@ -87,28 +129,16 @@ impl FontProvider for SystemCjkFontProvider {
         if !needs_cjk_fallback(first) {
             return None;
         }
-        self.font
-            .get_or_init(|| {
-                let path = system_cjk_font_path()?;
-                let bytes = fs::read(&path).ok()?;
-                #[cfg(feature = "tracing")]
-                tracing::info!(path = %path.display(), "Loaded CJK fallback font for egui");
-                Some(FontInsert::new(
-                    FONT_ID,
-                    FontData::from_owned(bytes),
-                    vec![
-                        InsertFontFamily {
-                            family: FontFamily::Proportional,
-                            priority: FontPriority::Lowest,
-                        },
-                        InsertFontFamily {
-                            family: FontFamily::Monospace,
-                            priority: FontPriority::Lowest,
-                        },
-                    ],
-                ))
-            })
-            .clone()
+        let (path, index) = self.find(first)?;
+        let bytes = fs::read(&path).ok()?;
+        #[cfg(feature = "tracing")]
+        tracing::info!(path = %path.display(), index, "Loaded CJK fallback font for egui");
+        let mut data = FontData::from_owned(bytes);
+        data.index = index;
+        Some(fallback(
+            &format!("{FONT_ID}-{}-{index}", path.display()),
+            data,
+        ))
     }
 }
 
@@ -122,106 +152,6 @@ fn needs_cjk_fallback(character: char) -> bool {
             | 0xFF00..=0xFFEF
             | 0x20000..=0x2FA1F
     )
-}
-
-fn candidate_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        dirs.push(home.join(".local/share/fonts"));
-        dirs.push(home.join(".fonts"));
-        dirs.push(home.join("Library/Fonts"));
-    }
-    #[cfg(windows)]
-    {
-        if let Some(windir) = env::var_os("WINDIR").map(PathBuf::from) {
-            dirs.push(windir.join("Fonts"));
-        }
-        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            dirs.push(local.join("Microsoft/Windows/Fonts"));
-        }
-    }
-    dirs.push(PathBuf::from("/usr/share/fonts"));
-    dirs.push(PathBuf::from("/usr/local/share/fonts"));
-    dirs.push(PathBuf::from("/System/Library/Fonts"));
-    dirs.push(PathBuf::from("/Library/Fonts"));
-    dirs
-}
-
-fn collect_fonts(dir: &Path, depth: u8, best: &mut Option<(u8, u64, PathBuf)>) {
-    if depth > 6 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            collect_fonts(&path, depth + 1, best);
-        } else if file_type.is_file()
-            && let Some(score) = font_score(&path)
-        {
-            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(u64::MAX);
-            let replace = best
-                .as_ref()
-                .is_none_or(|(best_score, best_size, _)| (score, size) < (*best_score, *best_size));
-            if replace {
-                *best = Some((score, size, path));
-            }
-        }
-    }
-}
-
-fn is_font_file(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "ttf" | "otf" | "ttc" | "otc"
-    )
-}
-
-fn font_score(path: &Path) -> Option<u8> {
-    if !is_font_file(path) {
-        return None;
-    }
-    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    if name.contains("droidsansfallback")
-        || name.contains("notosanssc")
-        || name.contains("sourcehansanscn")
-        || name.contains("sourcehansanssc")
-        || name.contains("wqy")
-        || name.contains("wenquanyi")
-        || name.contains("simhei")
-        || name.contains("msyh")
-        || name.contains("yahei")
-        || name.contains("pingfang")
-    {
-        Some(0)
-    } else if name.contains("notosanscjk")
-        || name.contains("notoserifcjk")
-        || name.contains("sourcehansans")
-    {
-        Some(1)
-    } else if name.contains("fandol")
-        || name.contains("simsun")
-        || name.contains("droidsansfallbackfull")
-    {
-        Some(2)
-    } else if name.contains("maple") && name.contains("cn")
-        || name.contains("sarasa")
-        || name.contains("lxgw")
-    {
-        Some(3)
-    } else if name.contains("cjk") {
-        Some(4)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -263,15 +193,9 @@ mod tests {
     }
 
     #[test]
-    fn prefers_compact_sans_cjk_fonts() {
-        assert_eq!(font_score(Path::new("DroidSansFallbackFull.ttf")), Some(0));
-        assert_eq!(font_score(Path::new("NotoSansCJK-Regular.ttc")), Some(1));
-        assert_eq!(font_score(Path::new("FandolHei-Regular.otf")), Some(2));
-        assert_eq!(
-            font_score(Path::new("MapleMono-NF-CN-Regular.ttf")),
-            Some(3)
-        );
-        assert_eq!(font_score(Path::new("Ubuntu-Light.ttf")), None);
-        assert_eq!(font_score(Path::new("NotoSansSC.txt")), None);
+    fn rejects_missing_glyphs() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(vec![0; 16]);
+        assert!(matching_face(&db, '中').is_none());
     }
 }

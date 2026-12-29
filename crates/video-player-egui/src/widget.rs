@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use video_player_wgpu_30::{Error, Player, VideoFrame, VideoRect, wgpu};
+use video_player_wgpu_30::{Error, Player, VideoFrame, VideoRect};
 
 /// Owns the displayed frame and caches registrations for recycled video textures.
 ///
@@ -81,6 +81,7 @@ impl VideoWidget {
         }
     }
 
+    /// Release texture registrations on this renderer and drop the displayed frame.
     pub fn clear(&mut self, renderer: &mut egui_wgpu::Renderer) {
         self.clear_textures(renderer);
         self.frame = None;

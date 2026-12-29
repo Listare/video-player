@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [lib]
+# The workspace API is documented through the video-player facade.
+doc = false
 name = "video_player_iced"
 path = "src/lib.rs"
 
@@ -13,10 +15,15 @@ runner = []
 tracing = ["video-player-wgpu-27/tracing", "dep:tracing"]
 
 [dependencies]
+video-player-ui = { path = "../video-player-ui", features = ["iced"] }
 video-player-wgpu-27 = { path = "../video-player-wgpu-27" }
 iced_widget = { version = "0.14.2", features = ["wgpu", "svg"] }
 iced_runtime = "0.14.0"
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+unic-langid = "0.9"
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
 
 [dev-dependencies]
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "x11", "wayland", "thread-pool"] }
+[package.metadata.docs.rs]
+all-features = true

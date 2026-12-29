@@ -10,13 +10,18 @@ use crate::VideoFrame;
 /// Rectangle in attachment pixels, measured from the top-left corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoRect {
+    /// Left edge in pixels.
     pub x: f32,
+    /// Top edge in pixels.
     pub y: f32,
+    /// Horizontal extent in pixels.
     pub width: f32,
+    /// Vertical extent in pixels.
     pub height: f32,
 }
 
 impl VideoRect {
+    /// Construct a rectangle in attachment coordinates. Use positive dimensions.
     pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
             x,
@@ -53,10 +58,15 @@ impl VideoRect {
 
 /// Attachment layout of the render passes where this renderer will be used.
 pub struct VideoPassLayout<'a> {
+    /// Formats in render-pass slot order, including unused slots.
     pub color_formats: &'a [Option<wgpu::TextureFormat>],
+    /// Index of the color attachment that receives the video.
     pub color_attachment: usize,
+    /// Depth and stencil attachment format, if present.
     pub depth_stencil_format: Option<wgpu::TextureFormat>,
+    /// Sample count shared by the render targets.
     pub sample_count: u32,
+    /// Active view mask for a multiview pass, or None for a single view.
     pub multiview_mask: Option<NonZeroU32>,
 }
 
@@ -92,6 +102,7 @@ struct CachedBinding {
 const CACHE_ENTRIES: usize = 16;
 
 impl VideoRenderer {
+    /// Create a pipeline for the given pass layout on the device that owns the video frames.
     pub fn new(device: &wgpu::Device, pass: &VideoPassLayout<'_>) -> Result<Self, Error> {
         let format = pass
             .color_formats
@@ -309,6 +320,7 @@ impl VideoRenderer {
     }
 }
 
+/// A draw prepared by [VideoRenderer::prepare]. It borrows the frame and pipeline for use in a compatible render pass.
 pub struct VideoDraw<'a> {
     pipeline: &'a wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,

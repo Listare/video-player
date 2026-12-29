@@ -52,17 +52,14 @@ typedef struct {
     AVFrame *frame;
     AVFrame *readback;
     AVBufferRef *hardware;
-    AVBufferRef *platform;
-    enum AVHWDeviceType platform_type;
-    uintptr_t d3d12_device;
-    char vaapi_device[64];
+    int shared_vulkan;
     struct SwsContext *scaler;
     SwrContext *resampler;
     AVChannelLayout previous_layout;
     int previous_rate;
     int previous_format;
     int stream[2], active, eof, flush;
-    int strict, vaapi_requested, hardware_format_unavailable;
+    int vaapi_requested, hardware_format_unavailable;
     int64_t origin;
     uint64_t video_packet_bytes, audio_packet_bytes;
 } Decoder;
@@ -127,61 +124,9 @@ static const AVCodec *find_software_decoder(const AVCodec *codec) {
     return NULL;
 }
 
-static const AVCodec *hardware_decoder(const AVCodec *codec, const AVBufferRef *vulkan,
-    enum AVHWDeviceType platform_type) {
-    if ((vulkan && codec_supports(codec, AV_HWDEVICE_TYPE_VULKAN)) ||
-        (platform_type != AV_HWDEVICE_TYPE_NONE && codec_supports(codec, platform_type)))
-        return codec;
-    const AVCodec *candidate = find_hardware_decoder(codec, platform_type);
-    if (!candidate && vulkan)
-        candidate = find_hardware_decoder(codec, AV_HWDEVICE_TYPE_VULKAN);
-    return candidate ? candidate : codec;
-}
-
-static enum AVHWDeviceType platform_type(int platform) {
-    switch (platform) {
-    case 1: return AV_HWDEVICE_TYPE_VAAPI;
-    case 2: return AV_HWDEVICE_TYPE_D3D12VA;
-    default: return AV_HWDEVICE_TYPE_NONE;
-    }
-}
-
-static int setup_platform(Decoder *decoder) {
-    if (decoder->platform)
-        return 0;
-#ifdef _WIN32
-    if (decoder->platform_type == AV_HWDEVICE_TYPE_D3D12VA && decoder->d3d12_device) {
-        AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D12VA);
-        if (ref) {
-            AVHWDeviceContext *hw = (void *)ref->data;
-            AVD3D12VADeviceContext *dx = hw->hwctx;
-            dx->device = (ID3D12Device *)decoder->d3d12_device;
-            ID3D12Device_AddRef(dx->device);
-            if (av_hwdevice_ctx_init(ref) >= 0) {
-                decoder->platform = ref;
-                return 0;
-            }
-            av_buffer_unref(&ref);
-        }
-    }
-#endif
-    const char *device = decoder->platform_type == AV_HWDEVICE_TYPE_VAAPI
-        && decoder->vaapi_device[0] ? decoder->vaapi_device : NULL;
-    int result = av_hwdevice_ctx_create(&decoder->platform, decoder->platform_type, device, NULL, 0);
-    if (result < 0 && device)
-        result = av_hwdevice_ctx_create(&decoder->platform, decoder->platform_type, NULL, NULL, 0);
-    if (result < 0)
-        decoder->platform_type = AV_HWDEVICE_TYPE_NONE;
-    return result;
-}
-
-static int set_decode_device(AVCodecContext *ctx, AVBufferRef *device) {
-    AVBufferRef *reference = av_buffer_ref(device);
-    if (!reference)
-        return AVERROR(ENOMEM);
-    av_buffer_unref(&ctx->hw_device_ctx);
-    ctx->hw_device_ctx = reference;
-    return 0;
+static enum AVHWDeviceType device_type(const Decoder *decoder) {
+    return decoder->hardware ? ((AVHWDeviceContext *)decoder->hardware->data)->type
+                             : AV_HWDEVICE_TYPE_NONE;
 }
 
 static int hardware_unavailable(const Decoder *decoder) {
@@ -207,7 +152,17 @@ static enum AVPixelFormat choose_format(AVCodecContext *ctx, const enum AVPixelF
     Decoder *decoder = ctx->opaque;
     decoder->hardware_format_unavailable = 0;
     for (const enum AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
-        if (*format == AV_PIX_FMT_VULKAN && decoder->hardware) {
+        if (!decoder->shared_vulkan) {
+            for (int i = 0;; i++) {
+                const AVCodecHWConfig *config = avcodec_get_hw_config(ctx->codec, i);
+                if (!config)
+                    break;
+                if (config->device_type == device_type(decoder) &&
+                    (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+                    config->pix_fmt == *format)
+                    return *format;
+            }
+        } else if (*format == AV_PIX_FMT_VULKAN) {
             AVBufferRef *ref = NULL;
             if (avcodec_get_hw_frames_parameters(ctx, decoder->hardware, *format, &ref) < 0)
                 continue;
@@ -221,10 +176,6 @@ static enum AVPixelFormat choose_format(AVCodecContext *ctx, const enum AVPixelF
             vk->usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
             if (av_hwframe_ctx_init(ref) >= 0 && vk->nb_layers == 1 &&
                 vk->format[0] == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) {
-                if (set_decode_device(ctx, decoder->hardware) < 0) {
-                    av_buffer_unref(&ref);
-                    return AV_PIX_FMT_NONE;
-                }
                 av_buffer_unref(&ctx->hw_frames_ctx);
                 ctx->hw_frames_ctx = ref;
                 return *format;
@@ -232,29 +183,11 @@ static enum AVPixelFormat choose_format(AVCodecContext *ctx, const enum AVPixelF
             av_buffer_unref(&ref);
         }
     }
-    if (decoder->platform_type != AV_HWDEVICE_TYPE_NONE) {
-        enum AVPixelFormat platform_format = decoder->platform_type == AV_HWDEVICE_TYPE_VAAPI
-            ? AV_PIX_FMT_VAAPI : AV_PIX_FMT_D3D12;
-        for (const enum AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
-            if (*format == platform_format && setup_platform(decoder) >= 0) {
-                if (set_decode_device(ctx, decoder->platform) < 0)
-                    return AV_PIX_FMT_NONE;
-                return *format;
-            }
-        }
-    }
-    if (!decoder->strict) {
-        for (const enum AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
-            const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(*format);
-            if (descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL))
-                return *format;
-        }
-    }
-    decoder->hardware_format_unavailable = decoder->strict;
+    decoder->hardware_format_unavailable = 1;
     return AV_PIX_FMT_NONE;
 }
 
-static int setup_hardware(Decoder *decoder, const VulkanConfig *config) {
+static int wrap_vulkan(AVBufferRef **out, const VulkanConfig *config) {
     if (!config)
         return AVERROR(ENOSYS);
     AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
@@ -286,7 +219,7 @@ static int setup_hardware(Decoder *decoder, const VulkanConfig *config) {
         av_buffer_unref(&ref);
         return result;
     }
-    decoder->hardware = ref;
+    *out = ref;
     return 0;
 }
 
@@ -314,7 +247,6 @@ void vp_reset(Decoder *decoder) {
     avcodec_free_context(&decoder->codec[0]);
     avcodec_free_context(&decoder->codec[1]);
     av_buffer_unref(&decoder->hardware);
-    av_buffer_unref(&decoder->platform);
     sws_freeContext(decoder->scaler);
     decoder->scaler = NULL;
     swr_free(&decoder->resampler);
@@ -323,8 +255,6 @@ void vp_reset(Decoder *decoder) {
     decoder->eof = decoder->flush = decoder->hardware_format_unavailable = 0;
     decoder->probing = 0;
     decoder->replay = decoder->probe_head;
-    decoder->vaapi_device[0] = '\0';
-    decoder->d3d12_device = 0;
 }
 
 void vp_close(Decoder *decoder) {
@@ -427,11 +357,8 @@ static int open_codec(Decoder *decoder, int slot, enum AVMediaType type) {
     if (slot == 0) {
         if (!codec)
             return AVERROR_DECODER_NOT_FOUND;
-        if (!decoder->hardware && decoder->platform_type == AV_HWDEVICE_TYPE_NONE && !decoder->strict) {
-            codec = find_software_decoder(codec);
-        } else {
-            codec = hardware_decoder(codec, decoder->hardware, decoder->platform_type);
-        }
+        codec = decoder->hardware ? find_hardware_decoder(codec, device_type(decoder))
+                                  : find_software_decoder(codec);
     } else {
         result = av_find_best_stream(decoder->input, type, -1, -1, &codec, 0);
         if (result < 0)
@@ -448,31 +375,14 @@ static int open_codec(Decoder *decoder, int slot, enum AVMediaType type) {
     if (result < 0)
         return result;
     ctx->pkt_timebase = decoder->input->streams[decoder->stream[slot]]->time_base;
-    if (slot == 0) {
-        if (decoder->hardware && !codec_supports(codec, AV_HWDEVICE_TYPE_VULKAN))
-            av_buffer_unref(&decoder->hardware);
-        if (decoder->platform_type != AV_HWDEVICE_TYPE_NONE &&
-            !codec_supports(codec, decoder->platform_type))
-            decoder->platform_type = AV_HWDEVICE_TYPE_NONE;
-
-        AVBufferRef *device = decoder->hardware;
-        if (!device && decoder->platform_type != AV_HWDEVICE_TYPE_NONE) {
-            result = setup_platform(decoder);
-            if (result < 0 && decoder->strict)
-                return result == AVERROR(ENOMEM) ? result : hardware_unavailable(decoder);
-            device = decoder->platform;
-        }
-        if (device) {
-            result = set_decode_device(ctx, device);
-            if (result < 0)
-                return result;
-            ctx->opaque = decoder;
-            ctx->get_format = choose_format;
-            ctx->apply_cropping = 0;
-            ctx->thread_count = 1;
-        } else if (decoder->strict) {
-            return hardware_unavailable(decoder);
-        }
+    if (slot == 0 && decoder->hardware) {
+        ctx->hw_device_ctx = av_buffer_ref(decoder->hardware);
+        if (!ctx->hw_device_ctx)
+            return AVERROR(ENOMEM);
+        ctx->opaque = decoder;
+        ctx->get_format = choose_format;
+        ctx->apply_cropping = 0;
+        ctx->thread_count = 1;
     }
     result = avcodec_open2(ctx, codec, NULL);
     return result < 0 ? video_decode_error(decoder, slot, result) : result;
@@ -562,35 +472,61 @@ void vp_media_info(const Decoder *decoder, MediaInfo *out) {
         avcodec_get_name(video->codec_id),
         avcodec_profile_name(video->codec_id, video->profile),
         video->width, video->height,
-        codec ? (find_software_decoder(codec) != NULL) |
-            ((find_hardware_decoder(codec, AV_HWDEVICE_TYPE_VULKAN) != NULL) << 1) |
-            ((find_hardware_decoder(codec, AV_HWDEVICE_TYPE_VAAPI) != NULL) << 2) |
-            ((find_hardware_decoder(codec, AV_HWDEVICE_TYPE_D3D12VA) != NULL) << 3) : 0,
+        codec && find_software_decoder(codec),
     };
+    if (!codec)
+        return;
+    enum AVHWDeviceType type = AV_HWDEVICE_TYPE_NONE;
+    while ((type = av_hwdevice_iterate_types(type)) != AV_HWDEVICE_TYPE_NONE) {
+        if (type < 32 && find_hardware_decoder(codec, type))
+            out->methods |= 1u << type;
+    }
 }
 
-int vp_platform_available(int platform, const char *device) {
-    enum AVHWDeviceType type = platform_type(platform);
-    if (type == AV_HWDEVICE_TYPE_NONE)
-        return 0;
-    AVBufferRef *ref = NULL;
-    int result = av_hwdevice_ctx_create(&ref, type, device, NULL, 0);
-    av_buffer_unref(&ref);
-    return result >= 0;
-}
-
-int vp_start(Decoder *decoder, int audio, int strict, const VulkanConfig *vk, int platform,
-    const char *vaapi_device, uintptr_t d3d12_device) {
-    decoder->strict = strict;
-    decoder->vaapi_requested = platform == 1;
-    if (vaapi_device && strlen(vaapi_device) < sizeof(decoder->vaapi_device))
-        memcpy(decoder->vaapi_device, vaapi_device, strlen(vaapi_device) + 1);
-    decoder->d3d12_device = d3d12_device;
-    decoder->platform_type = platform_type(platform);
-    int result = vk ? setup_hardware(decoder, vk) : 0;
-    if (result < 0 && strict && decoder->platform_type == AV_HWDEVICE_TYPE_NONE)
+int vp_device_create(AVBufferRef **out, int type, const char *name,
+                     const VulkanConfig *vk, uintptr_t d3d12) {
+    (void)d3d12;
+    if (vk)
+        return wrap_vulkan(out, vk);
+#ifdef _WIN32
+    if (d3d12) {
+        AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D12VA);
+        if (!ref)
+            return VP_HARDWARE_UNAVAILABLE;
+        AVHWDeviceContext *hw = (void *)ref->data;
+        AVD3D12VADeviceContext *dx = hw->hwctx;
+        dx->device = (ID3D12Device *)d3d12;
+        ID3D12Device_AddRef(dx->device);
+        int result = av_hwdevice_ctx_init(ref);
+        if (result < 0)
+            av_buffer_unref(&ref);
+        *out = ref;
         return result;
-    result = open_codec(decoder, 0, AVMEDIA_TYPE_VIDEO);
+    }
+#endif
+    return av_hwdevice_ctx_create(out, type, name, NULL, 0);
+}
+
+int vp_device_type(const AVBufferRef *device) {
+    return ((const AVHWDeviceContext *)device->data)->type;
+}
+
+AVBufferRef *vp_device_ref(const AVBufferRef *device) {
+    return av_buffer_ref(device);
+}
+
+void vp_device_free(AVBufferRef **device) {
+    av_buffer_unref(device);
+}
+
+int vp_start(Decoder *decoder, int audio, AVBufferRef *device, int shared_vulkan) {
+    if (decoder->codec[0] || decoder->hardware)
+        return AVERROR(EINVAL);
+    if (device && !(decoder->hardware = av_buffer_ref(device)))
+        return AVERROR(ENOMEM);
+    decoder->shared_vulkan = shared_vulkan;
+    decoder->vaapi_requested = device_type(decoder) == AV_HWDEVICE_TYPE_VAAPI;
+    int result = open_codec(decoder, 0, AVMEDIA_TYPE_VIDEO);
     if (result < 0)
         return result;
     if (audio) {
@@ -646,6 +582,8 @@ int vp_next(Decoder *decoder, FrameInfo *info) {
             int result = avcodec_receive_frame(decoder->codec[slot], decoder->frame);
             if (result >= 0) {
                 AVFrame *frame = decoder->frame;
+                if (!slot && !!decoder->hardware != !!frame->hw_frames_ctx)
+                    return hardware_unavailable(decoder);
                 AVRational time_base = decoder->codec[slot]->pkt_timebase;
                 *info = (FrameInfo){
                     frame->width, frame->height, frame->crop_left, frame->crop_top,
@@ -694,7 +632,7 @@ int vp_next(Decoder *decoder, FrameInfo *info) {
 
 int vp_vulkan_frame(const Decoder *decoder, VulkanFrame *out) {
     const AVFrame *frame = decoder->frame;
-    if (frame->format != AV_PIX_FMT_VULKAN)
+    if (!frame || frame->format != AV_PIX_FMT_VULKAN || !frame->hw_frames_ctx)
         return 0;
     const AVHWFramesContext *frames = (void *)frame->hw_frames_ctx->data;
     const AVVulkanFramesContext *context = frames->hwctx;
@@ -710,8 +648,13 @@ int vp_vulkan_frame(const Decoder *decoder, VulkanFrame *out) {
     return 1;
 }
 
+const AVFrame *vp_native_frame(const Decoder *decoder) {
+    return decoder->active == 0 && decoder->frame && decoder->frame->width > 0
+        ? decoder->frame : NULL;
+}
+
 AVFrame *vp_retain_frame(const Decoder *decoder) {
-    return av_frame_clone(decoder->frame);
+    return vp_native_frame(decoder) ? av_frame_clone(decoder->frame) : NULL;
 }
 
 void vp_free_frame(AVFrame *frame) {
@@ -719,6 +662,8 @@ void vp_free_frame(AVFrame *frame) {
 }
 
 void vp_vulkan_release(Decoder *decoder, uint64_t value) {
+    if (!vp_native_frame(decoder) || decoder->frame->format != AV_PIX_FMT_VULKAN)
+        return;
     AVVkFrame *frame = (void *)decoder->frame->data[0];
     frame->sem_value[0] = value;
 }
@@ -732,10 +677,10 @@ typedef struct {
 
 #define VP_FOURCC(a, b, c, d) ((uint32_t)MKTAG(a, b, c, d))
 
-/* The returned AVFrame retains both the PRIME descriptors and the VA surface. */
-AVFrame *vp_vaapi_export(const Decoder *decoder, DmaBufFrame *out) {
+/* The returned AVFrame retains both the PRIME descriptors and the source surface. */
+AVFrame *vp_dma_buf_export(const Decoder *decoder, DmaBufFrame *out) {
     const AVFrame *source = decoder->frame;
-    if (source->format != AV_PIX_FMT_VAAPI || !source->hw_frames_ctx)
+    if (!source || !source->hw_frames_ctx)
         return NULL;
     const AVHWFramesContext *frames = (void *)source->hw_frames_ctx->data;
     int ten_bit = frames->sw_format == AV_PIX_FMT_P010;
@@ -747,7 +692,8 @@ AVFrame *vp_vaapi_export(const Decoder *decoder, DmaBufFrame *out) {
         return NULL;
     mapped->format = AV_PIX_FMT_DRM_PRIME;
     // READ synchronizes decode; DIRECT prevents a software staging copy.
-    if (av_hwframe_map(mapped, source, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT) < 0)
+    if ((source->format == AV_PIX_FMT_DRM_PRIME ? av_frame_ref(mapped, source) :
+         av_hwframe_map(mapped, source, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT)) < 0)
         goto fail;
     const AVDRMFrameDescriptor *drm = (void *)mapped->data[0];
     if (!drm || drm->nb_objects != 1 || drm->objects[0].fd < 0)
@@ -796,7 +742,7 @@ typedef struct {
 
 int vp_d3d12_frame(const Decoder *decoder, uintptr_t device, D3d12Frame *out) {
     const AVFrame *source = decoder->frame;
-    if (source->format != AV_PIX_FMT_D3D12 || !source->hw_frames_ctx)
+    if (!source || source->format != AV_PIX_FMT_D3D12 || !source->hw_frames_ctx)
         return 0;
     const AVHWFramesContext *frames = (void *)source->hw_frames_ctx->data;
     const AVD3D12VADeviceContext *dx = frames->device_ctx->hwctx;
@@ -816,11 +762,9 @@ int vp_d3d12_frame(const Decoder *decoder, uintptr_t device, D3d12Frame *out) {
 
 int vp_rgba(Decoder *decoder, uint8_t *destination, int stride, int width, int height) {
     AVFrame *frame = decoder->frame;
-    if (frame->format == AV_PIX_FMT_VULKAN)
-        return AVERROR(ENOSYS);
-    int path = 0;
-    if (frame->format == AV_PIX_FMT_VAAPI || frame->format == AV_PIX_FMT_D3D12) {
-        path = frame->format == AV_PIX_FMT_VAAPI ? 1 : 2;
+    if (!vp_native_frame(decoder))
+        return AVERROR(EINVAL);
+    if (frame->hw_frames_ctx) {
         av_frame_unref(decoder->readback);
         int result = av_hwframe_transfer_data(decoder->readback, frame, 0);
         if (result < 0)
@@ -853,7 +797,7 @@ int vp_rgba(Decoder *decoder, uint8_t *destination, int stride, int width, int h
     int strides[] = {stride, 0, 0, 0};
     result = sws_scale(decoder->scaler, (const uint8_t *const *)frame->data, frame->linesize,
         0, frame->height, planes, strides);
-    return result < 0 ? result : result == frame->height ? path : AVERROR(EINVAL);
+    return result < 0 ? result : result == frame->height ? 0 : AVERROR(EINVAL);
 }
 
 /* Call with a null output for an upper bound in stereo sample frames. */

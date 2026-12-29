@@ -1,24 +1,31 @@
 //! Custom iced controls using the shared player state and actions.
 //!
 //! ```sh
-//! cargo run --features iced-runner --example custom_controls_iced -- video.mp4
+//! cargo run --features "iced runner" --example custom_controls_iced -- video.mp4
 //! ```
 
+use clap::Parser;
 use iced::{
     Element, Fill, Subscription, Task,
     widget::{button, column, container, row, slider, text},
     window,
 };
+use std::path::PathBuf;
 use video_player::iced::{
-    Controls, InitialState, PlaybackStatusKind, PlayerRequest, Strings, VideoMessage, VideoPlayer,
+    Controls, InitialState, PlaybackStatusKind, PlayerRequest, VideoMessage, VideoPlayer,
     format_time, runner,
 };
 
-fn main() -> iced::Result {
-    let source = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "video.mp4".into());
-    let request = PlayerRequest::new(source);
+#[derive(Parser)]
+struct Cli {
+    /// Local media path or FFmpeg URL.
+    #[arg(default_value = "video.mp4")]
+    source: PathBuf,
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let request = PlayerRequest::new(cli.source);
     runner::run(request, || {
         iced::application(App::new, App::update, App::view)
             .title(|_: &App| "video-player — custom iced controls".into())
@@ -28,7 +35,8 @@ fn main() -> iced::Result {
                 ..Default::default()
             })
             .run()
-    })
+    })?;
+    Ok(())
 }
 
 struct App {
@@ -63,7 +71,7 @@ impl App {
                 .retry_source(runner::request().expect("runner request"))
                 .initial_state(InitialState::playing())
                 .controls(Controls::hidden())
-                .strings(Strings::chinese())
+                .language("zh-CN".parse().expect("valid language identifier"))
                 .build()
             {
                 Ok(video) => self.video = Some(video),

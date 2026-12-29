@@ -7,32 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::HookError;
+use video_player_core::{HookError, backend::PlaybackBackend};
+
 use crate::config::{
     InitialState, PlaybackEvent, PlaybackState, PlaybackStatusKind, adjacent_speed,
 };
-
-/// Minimal playback operations the shared controller needs from a player.
-pub trait PlaybackBackend {
-    type Error;
-
-    fn play(&mut self);
-    fn pause(&mut self);
-    fn is_playing(&self) -> bool;
-    fn is_finished(&self) -> bool;
-    fn is_seeking(&self) -> bool;
-    fn position(&self) -> Duration;
-    fn duration(&self) -> Option<Duration>;
-    fn speed(&self) -> f32;
-    fn set_speed(&mut self, speed: f32) -> Result<(), Self::Error>;
-    fn volume(&self) -> f32;
-    fn set_volume(&mut self, volume: f32) -> Result<(), Self::Error>;
-    fn seek(&mut self, position: Duration) -> Result<(), Self::Error>;
-    fn status_kind(&self) -> PlaybackStatusKind;
-    fn video_buffered(&self) -> Duration;
-    fn audio_buffered(&self) -> Option<Duration>;
-    fn delivered_video_frames(&self) -> u64;
-}
 
 #[derive(Debug)]
 pub struct PlaybackController {
@@ -231,7 +210,7 @@ impl PlaybackController {
         let duration = player.duration();
         let delivered = player.delivered_video_frames();
         PlaybackState {
-            status: player.status_kind(),
+            status: player.status().into(),
             position: duration.map_or(position, |end| position.min(end)),
             duration,
             speed: player.speed(),
@@ -367,6 +346,7 @@ mod tests {
     use super::*;
     use crate::config::InitialState;
 
+    use video_player_core::PlaybackStatus;
     struct FakePlayer {
         playing: bool,
         finished: bool,
@@ -374,7 +354,7 @@ mod tests {
         duration: Option<Duration>,
         speed: f32,
         volume: f32,
-        status: PlaybackStatusKind,
+        status: PlaybackStatus,
     }
 
     impl Default for FakePlayer {
@@ -386,7 +366,7 @@ mod tests {
                 duration: Some(Duration::from_secs(100)),
                 speed: 1.0,
                 volume: 0.5,
-                status: PlaybackStatusKind::Paused,
+                status: PlaybackStatus::Paused,
             }
         }
     }
@@ -396,11 +376,11 @@ mod tests {
 
         fn play(&mut self) {
             self.playing = true;
-            self.status = PlaybackStatusKind::Playing;
+            self.status = PlaybackStatus::Playing;
         }
         fn pause(&mut self) {
             self.playing = false;
-            self.status = PlaybackStatusKind::Paused;
+            self.status = PlaybackStatus::Paused;
         }
         fn is_playing(&self) -> bool {
             self.playing
@@ -435,7 +415,7 @@ mod tests {
             self.position = position;
             Ok(())
         }
-        fn status_kind(&self) -> PlaybackStatusKind {
+        fn status(&self) -> PlaybackStatus {
             self.status
         }
         fn video_buffered(&self) -> Duration {
@@ -540,7 +520,7 @@ mod tests {
         controller.fail(HookError::expired("expired token"));
         assert_eq!(
             controller.error().map(|error| error.kind),
-            Some(crate::HookErrorKind::Expired)
+            Some(video_player_core::HookErrorKind::Expired)
         );
         controller.clear_error_state();
         assert_eq!(controller.error(), None);

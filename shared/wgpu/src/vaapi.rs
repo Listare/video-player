@@ -3,9 +3,10 @@ use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 use ash::vk;
 use wgpu::hal::{self, vulkan::Api};
 
-use video_player_core::{Decoder, Error, FrameInfo, VaapiExport};
+use video_player_core::backend::DmaBufExport;
+use video_player_core::{Decoder, Error, FrameInfo};
 
-use crate::{compat, video};
+use crate::video;
 
 pub(crate) const EXTENSIONS: [&std::ffi::CStr; 4] = [
     ash::khr::external_memory_fd::NAME,
@@ -57,7 +58,7 @@ struct Allocation {
     device: ash::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
-    _export: Option<VaapiExport>,
+    _export: Option<DmaBufExport>,
 }
 
 impl Drop for Allocation {
@@ -91,7 +92,7 @@ impl Frame {
         {
             return Ok(None);
         }
-        let export = match decoder.vaapi_export() {
+        let export = match decoder.dma_buf_export() {
             Some(export) => export,
             None => return Ok(None),
         };
@@ -127,12 +128,14 @@ impl Frame {
         };
         drop(hal);
         let texture = unsafe {
-            compat::create_texture_from_hal::<Api>(
-                device,
-                texture,
-                &desc,
-                wgpu::TextureUses::RESOURCE,
-            )
+            #[cfg(wgpu_27)]
+            {
+                device.create_texture_from_hal::<Api>(texture, &desc)
+            }
+            #[cfg(wgpu_30)]
+            {
+                device.create_texture_from_hal::<Api>(texture, &desc, wgpu::TextureUses::RESOURCE)
+            }
         };
         Ok(Some(Self { texture, image }))
     }
@@ -209,7 +212,7 @@ impl Frame {
 
 fn import_memory(
     hal: &hal::vulkan::Device,
-    export: VaapiExport,
+    export: DmaBufExport,
     format: vk::Format,
 ) -> Result<Allocation, Error> {
     let frame = &export.frame;

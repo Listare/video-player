@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! FFmpeg decoding, input probing, audio output, and shared playback types.
 //!
 //! This crate contains no GPU or window-system dependencies. The wgpu-versioned
@@ -12,20 +14,25 @@ mod ffmpeg_log;
 mod media;
 mod playback;
 
-pub use ash;
-pub use audio::{AudioOutput, AudioSink};
-pub use config::{
-    AutoDecodeOptions, DecodePath, HardwareAcceleration, HardwareBackend, PlayerOptions,
-};
-pub use decoder::{Decoder, FrameEvent, platform_available};
+pub use config::{HardwareBackend, PlayerOptions};
+pub use decoder::{DecodeDevice, Decoder, FrameEvent, VideoTarget};
 pub use error::{Error, FfmpegErrorKind, HookError, HookErrorKind, HttpErrorKind};
 pub use media::{DecodeCapabilities, DecodeMethod, InputOptions, MediaInput, VideoStreamInfo};
-pub use playback::{InputMeter, InputStats, PlaybackInfo, PlaybackStatus, VideoFrameInfo};
+pub use playback::{InputStats, PlaybackInfo, PlaybackStatus, VideoFrameInfo};
 
-#[cfg(target_os = "linux")]
-pub use decoder::VaapiExport;
-#[cfg(windows)]
-pub use ffi::D3d12Frame;
-#[cfg(target_os = "linux")]
-pub use ffi::DmaBufFrame;
-pub use ffi::{FrameInfo, InputCounters, VulkanConfig, VulkanFrame};
+pub use ffi::FrameInfo;
+
+// The versioned renderers are separate crates and share this private protocol.
+// Do not include these raw handles or queue internals in the application API.
+#[doc(hidden)]
+pub mod backend {
+    pub use crate::audio::AudioOutput;
+    #[cfg(windows)]
+    pub use crate::ffi::D3d12Frame;
+    pub use crate::ffi::{InputCounters, VulkanConfig, VulkanFrame};
+    pub use crate::playback::{InputMeter, PlaybackBackend};
+    #[cfg(target_os = "linux")]
+    pub use crate::{decoder::DmaBufExport, ffi::DmaBufFrame};
+}
+
+use backend::*;

@@ -6,7 +6,7 @@ use windows::{
 
 use video_player_core::{Decoder, FrameInfo};
 
-use crate::{compat, video};
+use crate::video;
 
 pub(crate) fn native_device(device: &wgpu::Device) -> usize {
     unsafe { device.as_hal::<Api>() }.map_or(0, |hal| hal.raw_device().as_raw() as usize)
@@ -65,12 +65,14 @@ impl Frame {
         // FFmpeg returns its decoded resource to COMMON. The DX12 HAL
         // represents COMMON as PRESENT in the texture state tracker.
         let texture = unsafe {
-            compat::create_texture_from_hal::<Api>(
-                device,
-                texture,
-                &desc,
-                wgpu::TextureUses::PRESENT,
-            )
+            #[cfg(wgpu_27)]
+            {
+                device.create_texture_from_hal::<Api>(texture, &desc)
+            }
+            #[cfg(wgpu_30)]
+            {
+                device.create_texture_from_hal::<Api>(texture, &desc, wgpu::TextureUses::PRESENT)
+            }
         };
         Some(Self {
             texture,

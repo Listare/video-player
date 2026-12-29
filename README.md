@@ -11,27 +11,31 @@ Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`li
 | `video-player-core` | FFmpeg shim/解码操作、输入探测、音频输出和播放公用类型，不依赖 wgpu 或窗口系统 |
 | `video-player-wgpu-27` | wgpu 27 的播放器、纹理导入和 `VideoRenderer` |
 | `video-player-wgpu-30` | wgpu 30 的播放器、纹理导入和 `VideoRenderer` |
+| `video-player-ui` | 两个前端共用的配置、快捷键、播放控制器、事件与图标，默认只依赖 core |
 | `video-player-egui` | egui 0.38.1 / egui-wgpu 0.38.1 的播放器组件、控制条与图标封装，使用 wgpu 30 |
 | `video-player-iced` | iced 0.14.0 的播放器组件、控制条与图标封装，使用 wgpu 27 |
 
-根 `video-player` 的 feature 与子 crate 一一对应：
+根 `video-player` 的 feature 与导出模块如下。启用任意 GUI 前端时都会提供 `video_player::ui`。
 
 | feature | 启用的子 crate / 重导出模块 |
 | --- | --- |
-| `core` | `video-player-core`，重导出为 `video_player::core` |
+| `core` | `video-player-core`，重导出到 `video_player` 根模块 |
 | `wgpu-27` | `video-player-wgpu-27`，重导出为 `video_player::wgpu27` |
 | `wgpu-30` | `video-player-wgpu-30`，重导出为 `video_player::wgpu30` |
 | `egui` | `video-player-egui`（同时启用 `wgpu-30`），重导出为 `video_player::egui` |
 | `iced` | `video-player-iced`（同时启用 `wgpu-27`），重导出为 `video_player::iced` |
-| `egui-runner` | `egui` + `video-player-egui/runner`，内置 winit/egui-wgpu 运行器 |
-| `iced-runner` | `iced` + `video-player-iced/runner`，内置设备共享 compositor 与运行辅助 |
+| `runner` | 为已启用的 `egui` 或 `iced` 启用内置独立窗口运行器（egui 使用 winit/egui-wgpu，iced 使用设备共享 compositor） |
 | `tracing` | 将 FFmpeg 和各 crate 日志转发到应用安装的 `tracing` subscriber |
 
-wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egui 0.38.1 对应 wgpu 30，iced 0.14.0 对应 wgpu 27。两个 GUI crate 都重导出对应 wgpu crate 的播放器 API，也可以直接使用 `video_player::wgpu30` 或 `video_player::wgpu27`。
+wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egui 0.38.1 对应 wgpu 30，iced 0.14.0 对应 wgpu 27。两个 GUI crate 都重导出对应 wgpu crate 的播放器 API，也可以直接使用 `video_player::wgpu30` 或 `video_player::wgpu27`。库不重导出 `wgpu` / `ash` 等第三方依赖，使用相关类型时需在应用中自行添加对应版本的依赖。
 
 ## 硬解与零拷贝
 
-默认使用 `HardwareAcceleration::Preferred` 和 `HardwareBackend::Auto`。播放器先尝试 Vulkan Video，再尝试当前系统的硬解后端。驱动缺少 Vulkan Video 扩展时，Linux 可以用 VA-API 解码并继续通过普通 Vulkan 渲染，Windows 可以用 D3D12 Video 解码并通过 wgpu DX12 或 Vulkan 渲染。
+`PlayerOptions` 只控制音频、音量和缓冲。手动打开时传入一个 `DecodeMethod`，失败直接返回错误。自动选择使用 `SelectionOptions::select_player` 或 `SelectionOptions::select_on_device`。选择层先尝试零拷贝，再尝试硬解回读，最后尝试软解。每次尝试都要成功渲染首帧。通过 `MediaInput::capabilities().backends()` 可枚举当前 FFmpeg 构建为该视频编码提供的 `HW_DEVICE_CTX` 后端，设备和驱动是否可用还需实际试解。
+
+`HardwareBackend` 覆盖 FFmpeg 9 的 vdpau、cuda、vaapi、dxva2、qsv、videotoolbox、d3d11va、drm、opencl、mediacodec、vulkan、d3d12va、amf、ohcodec。部分设备类型仅用于滤镜或编码。回读依赖 FFmpeg 支持将对应硬件帧传到系统内存。wgpu 零拷贝需要下表中的互操作能力，Linux 也会尝试直接映射其他后端的 DRM PRIME 帧。没有兼容导入方式时，强制零拷贝会失败。
+
+在 core 层用 `DecodeDevice::open(backend, name)` 创建指定设备，再调用 `decoder.start(audio, Some(&device))`。传入 `None` 使用软解。收到 `FrameEvent::Video` 后，调用 `decoder.output`，以 `VideoTarget::Native` 借用原始 AVFrame，或以 `VideoTarget::Rgba` 写入 CPU 缓冲区。应用自定义的原生导入器负责同步和帧生命周期。
 
 | 后端 | 适用平台 | 解码帧到 wgpu 的路径 |
 | --- | --- | --- |
@@ -39,33 +43,51 @@ wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egu
 | `Vaapi` | Linux | 通过 DMA-BUF 将兼容的 NV12 或 P010 解码表面导入 Vulkan 1.2 设备，在 GPU 上转换为 RGBA |
 | `D3d12` | Windows | 与 wgpu 的 DX12 后端共享 D3D12 设备，直接采样兼容的 NV12 或 P010 解码纹理，在 GPU 上转换为 RGBA |
 
-| 硬解策略 | 行为 |
+| 手动选择 | 行为 |
 | --- | --- |
-| `Preferred` | 优先尝试硬解，设备、解码器或格式协商不支持时允许软件解码 |
-| `RequireHardware` | 必须使用硬解，允许回读和上传 |
-| `Required` | 必须使用零拷贝硬解路径，平台或帧格式无法共享时返回错误 |
-| `Disabled` | 使用软件解码 |
+| `DecodeMethod::ZeroCopy(backend)` | 只尝试指定硬件后端的零拷贝 |
+| `DecodeMethod::Readback(backend)` | 只尝试指定硬件后端的回读 |
+| `DecodeMethod::Software` | 只使用软件解码 |
 
-`VideoFrame::path` 会报告 `VulkanZeroCopy`、`VaapiZeroCopy`、`D3d12ZeroCopy`、`VaapiReadback`、`D3d12Readback` 或 `SoftwareUpload`。纹理导入不可用时，`Preferred` 和 `RequireHardware` 允许 VA-API 和 D3D12VA 回读。也可以用 `frame.path.is_zero_copy()` 判断解码后的像素是否始终留在 GPU。
+已有 FFmpeg 设备时可使用 `MediaInput::prepare_with_device`。自动选择的 `SelectionOptions` 分别通过 `zero_copy`、`readback`、`software` 控制允许尝试的路径，默认全部开启。`backend: Some(HardwareBackend::Vaapi)` 只过滤硬解候选，禁用软解回退还需设置 `software: false`。
+
+`VideoFrame::path` 与 `DecodeMethod` 统一使用 `ZeroCopy(backend)`、`Readback(backend)` 和 `Software`。可用 `frame.path.is_zero_copy()` 判断像素是否始终留在 GPU。
 
 `Player::open` 会申请适合所选后端的纹理功能。使用 `open_on_device` 时，VA-API 要求 Vulkan 设备已启用 DMA-BUF 导入、DRM modifier 和外部队列归属扩展，D3D12VA 零拷贝要求 DX12 设备。NV12 需要 `TEXTURE_FORMAT_NV12`，P010 需要 `TEXTURE_FORMAT_P010` 和 `TEXTURE_FORMAT_16BIT_NORM`。VA-API 当前导入单 DMA-BUF 对象的解码表面。
 
 ### 可选的自动解码设备选择
 
-设置 `PlayerOptions::auto_decode = Some(AutoDecodeOptions::default())`（或 `.with_auto_decode(...)`）即可启用自动模式；`egui_player` / `iced_player` 可用 `--auto-decode` 开启，`--auto-min-fps` 调整最低帧率阈值。
+设置 `SelectionOptions.runtime` 可在首帧选择之外启用运行时切换；`egui_player` / `iced_player` 可用 `--auto-decode` 开启，`--auto-min-fps` 调整最低帧率阈值。
 
 - **渲染目标始终在 GUI 设备上**：输出 RGBA 纹理始终由 GUI 渲染器的 wgpu 设备/队列创建，视图迁移和上层绘制无需处理第二个纹理域。Linux 下运行器优先选择拥有已连接显示输出的 GPU 作为 GUI 设备（通过 `VK_EXT_physical_device_drm` 与 `/sys/class/drm/*/status` 判断），避免把无显示输出的独显当作渲染主设备；无法判断时回退到普通 surface adapter 顺序。
 - **优先同设备零拷贝**：候选顺序是目标（GUI）GPU 零拷贝硬解 → 同 GPU 硬解回读/上传 → 其他 GPU 硬解回读/上传 → FFmpeg 软件解码/上传。目标 GPU 不支持该码流硬解时自动尝试其他显卡或软解。
 - **动态性能回退**：播放期间按 `sample_window` 统计实际交付帧率和跳帧比例，低于 `max(min_fps, 流帧率 × 播放倍速 × min_fps_ratio)` 时切换到下一个候选；不会在同 GPU 的零拷贝/回读之间来回跳，而是换显卡或切到软解。切换会保留播放位置、倍速、音量和音频输出。
-- **设备创建**：如果由应用自行创建 GUI 设备，可用 `request_render_device(&adapter, &descriptor, options)` 申请带 VAAPI DMA-BUF / 平面视频导入能力的设备以启用同 GPU 零拷贝；已有普通 GUI 设备缺少这些特性时仍会自动回退到同 GPU 硬解回读或软解，不会报错。
-- **观察状态**：`PlaybackInfo` 增加 `skipped_video_frames`、`auto_decode_switches`；`Player::decode_backend_name()` 返回当前后端描述，`Player::is_auto_decode()` 判断是否启用。底层入口为 `Player::open_input_auto(...)` / `Player::open_input_auto_on_device(...)`。
+- **设备创建**：如果由应用自行创建 GUI 设备，可用 `selection.request_render_device(&adapter, &descriptor)` 申请带 VAAPI DMA-BUF / 平面视频导入能力的设备以启用同 GPU 零拷贝；已有普通 GUI 设备缺少这些特性时仍会自动回退到同 GPU 硬解回读或软解，不会报错。
+- **观察状态**：`PlaybackInfo` 增加 `skipped_video_frames`、`auto_decode_switches`；`Player::decode_backend_name()` 返回当前后端描述，`Player::is_auto_decode()` 判断是否启用。
 
 ```rust,ignore
-use video_player::wgpu30::{AutoDecodeOptions, PlayerOptions};
+use video_player::wgpu30::{AutoDecodeOptions, PlayerRequest, SelectionOptions};
 
-let options = PlayerOptions::default().with_auto_decode(AutoDecodeOptions::default());
+let request = PlayerRequest::new("video.mp4").selection(SelectionOptions {
+    runtime: Some(AutoDecodeOptions::default()),
+    ..Default::default()
+});
 ```
 
+
+## 文档
+
+完整 API 文档统一在 `video_player` 下。默认 feature 为空，生成本地文档时请启用全部 feature。
+
+```sh
+cargo doc -p video-player --all-features --no-deps --open
+```
+
+从旧版文档切换时，先执行一次 `cargo clean --doc` 清理旧的页面和搜索索引。使用 `--workspace --all-features --no-deps` 也只生成一个入口。docs.rs 已配置为启用全部 feature。
+
+- `core` 集中展示 FFmpeg 接口、解码选项和共享类型。
+- `wgpu27` 和 `wgpu30` 分别展示对应版本的播放器与渲染接口。
+- `egui` 和 `iced` 展示各自的组件和运行器。它们仍然转导出对应的 wgpu 接口，文档中的类型链接会跳转到所属模块。
 
 ## 构建
 
@@ -73,34 +95,34 @@ let options = PlayerOptions::default().with_auto_decode(AutoDecodeOptions::defau
 - **Windows** 使用 MSVC Rust 工具链和 Vulkan SDK，设置 `FFMPEG_DIR` 为 FFmpeg 9 共享开发包目录，目录下应有 `include` 和含导入库的 `lib`。把含 FFmpeg DLL 的目录加入 `PATH`。D3D12 Video 需要启用 D3D12VA 的 FFmpeg 和支持相应视频格式的驱动。Vulkan SDK 提供编译所需的头文件，D3D12 Video 播放无需 Vulkan Video 扩展。
 
 ```sh
-cargo check --all-targets --features "egui-runner iced-runner tracing"
+cargo check --all-targets --features "egui iced window tracing"
 cargo run --features "wgpu-30 tracing" --example play -- video.mp4
 cargo run --features "wgpu-30 tracing" --example play -- "https://example.com/video.mp4"
 # 开箱即用的最小运行器
-cargo run --features "egui-runner" --example minimal_egui -- video.mp4
-cargo run --features "iced-runner" --example minimal_iced -- video.mp4
+cargo run --features "egui runner" --example minimal_egui -- video.mp4
+cargo run --features "iced runner" --example minimal_iced -- video.mp4
 # 完整示例：命令行参数、硬解策略、全屏、统计浮层等
 cargo run --features "egui tracing" --example egui_player -- video.mp4
-cargo run --features "iced-runner tracing" --example iced_player -- video.mp4
+cargo run --features "iced runner tracing" --example iced_player -- video.mp4
 # 自动选择解码设备/GPU，并在性能不足时回退
 cargo run --features "egui tracing" --example egui_player -- --auto-decode video.mp4
-cargo run --features "iced-runner tracing" --example iced_player -- --auto-decode video.mp4
+cargo run --features "iced runner tracing" --example iced_player -- --auto-decode video.mp4
 # 自定义控制条/自定义 UI/换源
-cargo run --features "egui-runner" --example customized_egui -- video.mp4
-cargo run --features "iced-runner" --example customized_iced -- video.mp4
-cargo run --features "egui-runner" --example custom_controls_egui -- video.mp4
-cargo run --features "iced-runner" --example custom_controls_iced -- video.mp4
-cargo run --features "egui-runner" --example switch_source_egui -- first.mp4 second.mp4
-cargo run --features "iced-runner" --example switch_source_iced -- first.mp4 second.mp4
-cargo run --features "egui-runner" --example refresh_source_egui -- expired.mp4 fresh.mp4
-cargo run --features "iced-runner" --example refresh_source_iced -- expired.mp4 fresh.mp4
+cargo run --features "egui runner" --example customized_egui -- video.mp4
+cargo run --features "iced runner" --example customized_iced -- video.mp4
+cargo run --features "egui runner" --example custom_controls_egui -- video.mp4
+cargo run --features "iced runner" --example custom_controls_iced -- video.mp4
+cargo run --features "egui runner" --example switch_source_egui -- first.mp4 second.mp4
+cargo run --features "iced runner" --example switch_source_iced -- first.mp4 second.mp4
+cargo run --features "egui runner" --example refresh_source_egui -- expired.mp4 fresh.mp4
+cargo run --features "iced runner" --example refresh_source_iced -- expired.mp4 fresh.mp4
 # Linux
 cargo run --features "wgpu-30 tracing" --example play -- video.mp4 --hw-backend vaapi --require-zero-copy
 # Windows
 cargo run --features "wgpu-30 tracing" --example play -- video.mp4 --hw-backend d3d12 --require-zero-copy
 ```
 
-播放示例会按候选顺序试解首帧，失败后用同一个输入尝试下一项。`--hw-backend auto` 会检查能向窗口显示的适配器，先跨适配器尝试 Vulkan Video 和平台零拷贝，再尝试可回读的硬解，最后尝试软件解码。`--hw-backend` 限定参与尝试的硬解后端。`--require-zero-copy` 只试零拷贝，`--require-hardware` 也允许硬解后回读，`--software` 只试软件解码。默认允许在硬解候选全部失败后尝试软件解码。
+播放示例会按候选顺序试解首帧，失败后用同一个输入尝试下一项。`--hw-backend auto` 会检查能向窗口显示的适配器，先跨适配器尝试 Vulkan Video 和平台零拷贝，再尝试可回读的硬解，最后尝试软件解码。`--hw-backend` 限定参与尝试的硬解后端。`--readback` 只试硬解回读，`--require-zero-copy` 只试零拷贝，`--require-hardware` 也允许硬解后回读，`--software` 只试软件解码。默认允许在硬解候选全部失败后尝试软件解码。
 
 `play` 示例通过 `winit` 打开窗口，使用库的 `VideoRenderer` 按宽高比显示 `VideoFrame`。`egui_player` 和 `iced_player` 使用相同的命令行参数和播放范围，并通过对应 GUI crate 的 `VideoPlayer` builder 构建：设备/解码选择、视频绘制、控制条、占位/错误/重试、初始状态、定时驱动、重绘调度和键盘快捷键都由库提供。完整示例同时启用状态/全屏/浏览器式画中画小窗（把视频视图移到新窗口，原窗口显示占位和“返回主窗口”按钮，niri 下通过 IPC 将新窗口设为浮动右下角）/统计浮层、选择 Hook、统计 Provider、自定义动作、事件日志、动态标题和自定义错误层（egui）。`minimal_egui` / `minimal_iced` 展示最短的可运行代码，其余示例展示自定义主题、文案、控件、自定义 UI 和换源/重试。三个底层/完整示例共用下面的键盘快捷键。库本身无需窗口系统。
 
@@ -168,7 +190,7 @@ let mut input = MediaInput::open_with_options("https://example.com/video.m3u8", 
 
 ```rust,ignore
 use std::io::ErrorKind;
-use video_player::core::{FfmpegErrorKind, HttpErrorKind};
+use video_player::{FfmpegErrorKind, HttpErrorKind};
 
 match error.ffmpeg_kind() {
     Some(FfmpegErrorKind::Http(HttpErrorKind::NotFound)) => show_missing_video(),
@@ -209,7 +231,8 @@ draw.draw(&mut pass, |pass| {
 `MediaInput::open` 打开本地文件或网络流，并保留已打开的 demuxer 及探测时缓存的输入包。`video()` 返回编码、profile 和分辨率，`decode_methods(&adapter)` 返回按优先级排列的候选。选定方式后，把同一个输入移交给 `Player::open_input`。已经有 wgpu 设备的应用可使用 `Player::open_input_on_device`。
 
 ```rust,no_run
-use video_player::wgpu30::{Error, MediaInput, Player, PlayerOptions, wgpu};
+use video_player::wgpu30::{Error, MediaInput, Player, PlayerOptions};
+use wgpu;
 
 async fn select_decoder(adapter: &wgpu::Adapter) -> Result<Player, Error> {
     let input = MediaInput::open("video.mp4")?;
@@ -224,7 +247,7 @@ async fn select_decoder(adapter: &wgpu::Adapter) -> Result<Player, Error> {
     // 在同一渲染线程管理播放器和相关的 GPU 队列提交。
     let descriptor = wgpu::DeviceDescriptor::default();
     let mut player = unsafe {
-        Player::open_input(input, adapter, &descriptor, method.apply(PlayerOptions::default()))
+        Player::open_input(input, adapter, &descriptor, method, PlayerOptions::default())
             .await?
     };
     player.play();
@@ -241,7 +264,8 @@ async fn select_decoder(adapter: &wgpu::Adapter) -> Result<Player, Error> {
 失败时，`PrepareError` 同时返回错误和原来的 `MediaInput`。下次尝试会从缓存的压缩包开头重放，接着读原 demuxer。应用无需重新打开 URL，也无需 seek。
 
 ```rust,no_run
-use video_player::wgpu30::{MediaInput, Player, PlayerOptions, wgpu};
+use video_player::wgpu30::{MediaInput, Player, PlayerOptions};
+use wgpu;
 
 async fn prepare(adapter: &wgpu::Adapter) -> Result<Player, video_player::wgpu30::Error> {
     let mut input = MediaInput::open("video.mp4")?;
@@ -272,18 +296,18 @@ async fn prepare(adapter: &wgpu::Adapter) -> Result<Player, video_player::wgpu30
 ## 接入
 
 ```rust,no_run
-use video_player::wgpu30::{HardwareAcceleration, Player, PlayerOptions, wgpu};
+use video_player::wgpu30::{DecodeMethod, Player, PlayerOptions};
+use wgpu;
 
 async fn open_file(adapter: &wgpu::Adapter) -> Result<Player, video_player::wgpu30::Error> {
     let options = PlayerOptions {
-        hardware: HardwareAcceleration::Preferred,
         audio: true,
         volume: 0.8,
         ..Default::default()
     };
     // 播放器和所有 GPU 队列操作都由同一渲染线程管理。
     let mut player = unsafe {
-        Player::open("video.mp4", adapter, &wgpu::DeviceDescriptor::default(), options).await?
+        Player::open("video.mp4", adapter, &wgpu::DeviceDescriptor::default(), DecodeMethod::Software, options).await?
     };
     player.play();
     Ok(player)
@@ -313,13 +337,13 @@ let status = info.status;
 
 `video_bytes_per_second` 统计解复用读出的压缩视频包，首帧试解时重放的包只计一次。`io_bytes_per_second` 是 FFmpeg 主 I/O 上下文报告的读取速率，包含容器数据；部分分段流没有可汇总的主 I/O 计数，因此该值可能是 `None`。音视频缓存时长用媒体时间估算。`Buffering` 表示播放时钟正在走且当前没有覆盖它的已解码视频数据，应用可据此更新界面。
 
-两个 GUI crate 都提供底层 `VideoWidget`（只负责视频纹理展示）和更高层的 `VideoPlayer`（组合组件）。`VideoPlayer` 通过 builder 配置播放器来源、初始状态、控制条、主题/调色板、文案和自定义控件，并接管解码更新、定时驱动、重绘调度、错误/重试与键盘快捷键。两个 crate 共用 `shared/wgpu` 的设备选择逻辑和 `shared/ui` 的控制状态模型，因此配置与动作语义保持一致。
+两个 GUI crate 都提供底层 `VideoWidget`（只负责视频纹理展示）和更高层的 `VideoPlayer`（组合组件）。`VideoPlayer` 通过 builder 配置播放器来源、初始状态、控制条、主题/调色板、文案和自定义控件，并接管解码更新、定时驱动、重绘调度、错误/重试与键盘快捷键。两个前端分别使用对应版本的 wgpu 实现。通用配置、动作、事件与图标由 `video-player-ui` 定义一次。可以从 `video_player::ui` 或任一已启用的前端模块导入，同一份配置可以在两个前端之间复用。
 
 ## 快速开始
 
 ### 1. 独立窗口（开箱即用运行器）
 
-`egui-runner` 启用 winit + egui-wgpu 运行器，自动选择 adapter/硬解路径并创建窗口和 `VideoPlayer`：
+`egui` + `runner` 启用 winit + egui-wgpu 运行器，自动选择 adapter/硬解路径并创建窗口和 `VideoPlayer`：
 
 ```rust,no_run
 use video_player::egui::{PlayerRequest, runner};
@@ -334,9 +358,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-完整示例见 `examples/minimal_egui.rs`。`RunnerOptions` 可配置窗口标题/尺寸、`InitialState`、`Controls`、`PlayerTheme`、调色板、`OverlayColors`、`Strings` 和 `custom_ui` 回调（替换整个默认布局）。
+完整示例见 `examples/minimal_egui.rs`。`RunnerOptions` 可配置窗口标题/尺寸、`InitialState`、`Controls`、`PlayerTheme`、调色板、`OverlayColors` 和 `custom_ui` 回调（替换整个默认布局）。
 
-`iced-runner` 启用内置 compositor：它先按播放配置选择解码设备和解码方法，再让 iced 渲染器使用同一个 wgpu 设备，避免应用自己复制 compositor。完整最小代码见 `examples/minimal_iced.rs`，与 runner 模块的 doctest 逻辑一致：
+`iced` + `runner` 启用内置 compositor：它先按播放配置选择解码设备和解码方法，再让 iced 渲染器使用同一个 wgpu 设备，避免应用自己复制 compositor。完整最小代码见 `examples/minimal_iced.rs`，与 runner 模块的 doctest 逻辑一致：
 
 ```rust,no_run
 use iced::{Element, Fill, Subscription, Task, window};
@@ -455,14 +479,14 @@ video.view(iced::Length::Fill, iced::Length::Fill).map(Message::Video)
 
 - 使用 `runner` feature 时，用 `runner::run` + `runner::take_player()` 获得共享硬解设备的默认路径；
 - 已有自己的 iced pipeline/compositor 时，用 `.player(player)` 传入已打开的 `Player`（必须与 iced 渲染器同一设备），`view` 的 Renderer 泛型兼容自定义 compositor；
-- `.source(path)` 可延迟到首帧渲染拿到 iced 设备后通过 `Player::open_input_on_device` 打开（不跨 adapter 选择；需要完整硬解选择时用 runner）；
+- `.source(path)` 可延迟到首帧渲染拿到 iced 设备后通过 `SelectionOptions::select_on_device` 打开（不跨 adapter 选择；需要完整硬解选择时用 runner）；
 - 全屏按钮发出 `VideoMessage::ToggleFullscreen`，使用 `video_player::iced::toggle_fullscreen(window_id)` 生成切换窗口模式的 `Task`；
 - `set_source(...)`、`set_source_on_device(...)`、`retry()` / `reopen()` 支持换源和错误恢复；错误层在已配置 source 时显示重试按钮。
 
 ### 配置控制条
 
 ```rust,ignore
-use video_player::egui::{ControlPosition, Controls, KeyChord, KeyCode, Strings, VolumeStyle};
+use video_player::egui::{ControlPosition, Controls, KeyChord, KeyCode, VolumeStyle};
 
 let controls = Controls::default()
     .with_status(true)
@@ -482,13 +506,13 @@ let controls = Controls::default()
 
 - 可开关：`play_pause`、`restart`、`seek`、`time`、`volume`、`speed`、`status`、`fullscreen`、`stats`、`shortcuts`、`auto_hide`。`Controls::hidden()` 同时关闭控制条和快捷键。`scale` 控制条整体缩放，`compact_width` 控制紧凑布局阈值。
 - 内置交互：点击视频播放/暂停、双击全屏（`fullscreen` 开启时）、进度条拖动显示目标时间并在松手后 seek、缓冲区间显示、音量内联/悬停弹出切换、错误/重试、结束/重播、缓冲/首帧占位、播放信息统计浮层。
-- 自定义：`Strings::english()` / `Strings::chinese()` 或自行覆盖字段；`PlayerTheme` + `.palette(...)` + `.overlay(...)` 覆盖颜色；egui 用 `.extra_controls(|ui, player| ...)` 追加控件或用 `Controls::hidden()` 自行布局；iced 用 `.custom_control(icon, label, command)` 追加按钮，通过 `VideoMessage::Custom(command)` 回传应用。画中画/小窗属于应用窗口管理：库只通过 `PlayerAction::TogglePictureInPicture` / `VideoMessage::Action(TogglePictureInPicture)` 通知动作，由应用决定移动当前窗口或创建新窗口。完整示例演示浏览器式小窗：视频视图移到新的置顶无边框窗口，原窗口显示占位与“返回主窗口”，niri 下用 IPC 设为浮动右下角；egui 可用 `VideoPlayer::move_to_renderer(old_renderer, new_renderer)` 在渲染器/窗口间迁移视图并重绑当前帧纹理。
+- 界面文案使用 `fluent-rs` 按播放器翻译，内置 `en` / `zh-CN` 位于 `crates/video-player-ui/locales/`，默认跟随系统语言，可在 builder 上通过 `.language(language_id)` 指定；`PlayerTheme` + `.palette(...)` + `.overlay(...)` 覆盖颜色；egui 用 `.extra_controls(|ui, player| ...)` 追加控件或用 `Controls::hidden()` 自行布局；iced 用 `.custom_control(icon, label, command)` 追加按钮，通过 `VideoMessage::Custom(command)` 回传应用。画中画/小窗属于应用窗口管理：库只通过 `PlayerAction::TogglePictureInPicture` / `VideoMessage::Action(TogglePictureInPicture)` 通知动作，由应用决定移动当前窗口或创建新窗口。完整示例演示浏览器式小窗：视频视图移到新的置顶无边框窗口，原窗口显示占位与“返回主窗口”，niri 下用 IPC 设为浮动右下角；egui 可用 `VideoPlayer::move_to_renderer(old_renderer, new_renderer)` 在渲染器/窗口间迁移视图并重绑当前帧纹理。
 - iced 的 `animate` 退化为即时显示/隐藏；egui 使用淡入淡出。
-- 图标来自 Lucide 0.468.0（play、pause、square、refresh-cw、volume-2、volume-x、maximize、minimize、settings、picture-in-picture-2、list-video、more-vertical、bar-chart-3、chevron-left/right），SVG 与许可证位于 `shared/assets/lucide/`。egui 导出 `Icon` 和可复用的 `IconCache`，iced 导出 `Icon::view(size, color)`。
+- 图标来自 Lucide 0.468.0（play、pause、square、refresh-cw、volume-2、volume-x、maximize、minimize、settings、picture-in-picture-2、list-video、more-vertical、bar-chart-3、chevron-left/right），SVG 与许可证位于 `crates/video-player-ui/assets/lucide/`。egui 导出 `Icon` 和可复用的 `IconCache`，iced 导出 `Icon::view(size, color)`。
 
 ### egui 中文字体
 
-egui 默认字体只覆盖拉丁/西里尔字符。`video-player-egui` 会自动注册一个懒加载的系统 CJK 字体 Provider（`fonts::install_cjk_font_provider`）：只有实际渲染到缺失字形时才扫描系统字体目录（Linux 的 `/usr/share/fonts`、Windows 字体目录、macOS 字体目录等），并作为最低优先级 fallback 注入，不覆盖应用已有字体。
+egui 默认字体只覆盖拉丁/西里尔字符。`video-player-egui` 会自动注册一个懒加载的系统 CJK 字体 Provider（`fonts::install_cjk_font_provider`）：首次遇到缺失的 CJK 字符时才通过 `fontdb` 查找系统字体，使用 `ttf-parser` 验证字形覆盖并保留字体集合中的字面索引，并作为最低优先级 fallback 注入，不覆盖应用已有字体。
 
 - 内置 runner 和 `VideoPlayer::show` 会自动确保 Provider 已安装；
 - 可用环境变量 `VIDEO_PLAYER_CJK_FONT=/path/font.ttf` 指定字体文件；
@@ -504,7 +528,7 @@ iced 使用 iced 自身的文字渲染/系统字体栈，不需要该 Provider�
 - `state()` 返回 `PlaybackState` 快照（状态、位置、时长、音量、静音、缓冲、速度、结束标记等）；iced 在播放器尚未打开时返回 `Option`。
 - 高层动作：`play()`、`pause()`、`toggle_play()`、`restart()`、`seek(...)`、`seek_by(seconds)`、`set_volume(...)`、`set_muted(...)`、`toggle_mute()`、`set_speed(...)`、`step_speed(...)`、`is_playing()`、`is_finished()`、`status()`。
 - `take_events()` 读取状态变化、结束和失败事件，供自定义 UI 或业务逻辑使用。
-- `muted` 记忆、拖动 scrub、错误/结束状态、快捷键 `Keymap` 解析共享在 `shared/ui/control.rs`；自定义 UI 示例见 `examples/custom_controls_egui.rs` 和 `examples/custom_controls_iced.rs`，换源/重试示例见 `examples/switch_source_egui.rs` 和 `examples/switch_source_iced.rs`。
+- `muted` 记忆、拖动 scrub、错误/结束状态、快捷键 `Keymap` 解析共享在 `video-player-ui`；自定义 UI 示例见 `examples/custom_controls_egui.rs` 和 `examples/custom_controls_iced.rs`，换源/重试示例见 `examples/switch_source_egui.rs` 和 `examples/switch_source_iced.rs`。
 - `player_mut()` 仍作为高级逃生口保留。
 
 ### Hook 扩展点
@@ -515,16 +539,16 @@ iced 使用 iced 自身的文字渲染/系统字体栈，不需要该 Provider�
 
 ```rust,ignore
 use video_player::egui::{
-    HookError, PlayerRequest, SourceProvider, SourceReason, SourceState,
+    HookError, PlayerRequest, SourceProvider, SourceResolveReason, SourceState,
 };
 
 struct RefreshProvider { /* initial / fresh / channel */ }
 
 impl SourceProvider for RefreshProvider {
-    fn resolve(&mut self, reason: SourceReason) -> SourceState {
+    fn resolve(&mut self, reason: SourceResolveReason) -> SourceState {
         match reason {
-            SourceReason::Initial => SourceState::Ready(PlayerRequest::new("initial.mp4")),
-            SourceReason::Retry | SourceReason::Reconnect => {
+            SourceResolveReason::Initial => SourceState::Ready(PlayerRequest::new("initial.mp4")),
+            SourceResolveReason::Retry | SourceResolveReason::Reconnect => {
                 // 失败时可返回结构化错误，按 kind/code 判定而不是匹配字符串
                 SourceState::Failed(HookError::expired("temporary URL expired").with_code(401))
                 // 或者返回 Pending，让库在重绘/Tick 中继续轮询
@@ -540,11 +564,11 @@ egui/iced 的 `VideoPlayerBuilder::source_provider(...)`、egui `RunnerOptions.s
 
 - **动作 Hook**：共享 `PlayerAction`（播放/静音/重播/全屏/画中画/统计/重试/刷新源/`Custom`）。egui 用 `on_action(|ctx, action| bool)` 拦截并回退默认行为；iced 用 `custom_action(icon, label, action)` 和 `VideoMessage::Action(action)`，`Controls::picture_in_picture` 提供画中画按钮。
 - **UI/事件 Hook**：egui `error_ui`（收到 `&HookError`，`ErrorUiContext::retry_button`/`request_retry`/`refresh_source`）、`stats_provider`、`extra_controls_with_state`、`on_event`；iced `stats_provider`、`custom_action`；错误/重试可通过 `VideoMessage::Retry`/`PlaybackEvent` 由应用异步处理。
-- **解码器选择 Hook**：底层 `select_player_with_hooks` 配合 `SelectionHooks`（过滤/排序/失败回调/选中回调）；egui runner 用 `RunnerOptions.selection_hooks`，iced runner 用 `runner::run_with_hooks`。
+- **解码器选择 Hook**：底层 `SelectionOptions::select_player_with_hooks` 配合 `SelectionHooks`（过滤/排序/失败回调/选中回调）；egui runner 用 `RunnerOptions.selection_hooks`，iced runner 用 `runner::run_with_hooks`。
 - **Runner Hook**：egui `RunnerOptions.title_provider` 动态标题、`source_provider`、`selection_hooks`；`RunnerOptions.custom_ui` 替换布局；iced runner 用 `runner::request()`、`run_with_hooks`。
 
 ### 线程与平台说明
 
-`Player` 内部的音频流非 `Send`，因此播放器打开、更新和销毁必须保持在事件循环/渲染线程。内置运行器遵守这一约束；启动阶段的打开/首帧试解也在该线程同步发生，界面在首帧前显示等待占位。Linux 需要 FFmpeg 9、Vulkan/VA-API 驱动和可访问的渲染节点；Windows 使用 FFMPEG_DIR 指向的 FFmpeg 9 共享开发包和 Vulkan SDK。自定义 compositor 可直接使用 `wgpu27::surface_adapters` / `select_player` 等库接口。
+`Player` 内部的音频流非 `Send`，因此播放器打开、更新和销毁必须保持在事件循环/渲染线程。内置运行器遵守这一约束；启动阶段的打开/首帧试解也在该线程同步发生，界面在首帧前显示等待占位。Linux 需要 FFmpeg 9、Vulkan/VA-API 驱动和可访问的渲染节点；Windows 使用 FFMPEG_DIR 指向的 FFmpeg 9 共享开发包和 Vulkan SDK。自定义 compositor 可直接使用 `SelectionOptions::surface_adapters` / `SelectionOptions::select_player` 等库接口。
 
 `VideoRenderer` 持有 presentation pipeline，并按裁剪坐标缓存矩形 uniform，按裁剪坐标和纹理缓存绑定组。缓存有固定上限。绘制在 pass 末尾时，`draw_last` 可省去恢复调用方绑定的命令。

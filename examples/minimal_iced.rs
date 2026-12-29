@@ -1,21 +1,28 @@
 //! Minimal iced player built with the bundled runner/compositor.
 //!
 //! ```sh
-//! cargo run --features iced-runner --example minimal_iced -- video.mp4
+//! cargo run --features "iced runner" --example minimal_iced -- video.mp4
 //! ```
 
+use clap::Parser;
 use iced::{
     Element, Fill, Subscription, Task,
     widget::{container, text},
     window,
 };
+use std::path::PathBuf;
 use video_player::iced::{InitialState, PlayerRequest, VideoMessage, VideoPlayer, runner};
 
-fn main() -> iced::Result {
-    let source = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "video.mp4".into());
-    let request = PlayerRequest::new(source);
+#[derive(Parser)]
+struct Cli {
+    /// Local media path or FFmpeg URL.
+    #[arg(default_value = "video.mp4")]
+    source: PathBuf,
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let request = PlayerRequest::new(cli.source);
     runner::run(request, || {
         iced::application(App::new, App::update, App::view)
             .title(|_: &App| "video-player — iced".into())
@@ -25,7 +32,8 @@ fn main() -> iced::Result {
                 ..Default::default()
             })
             .run()
-    })
+    })?;
+    Ok(())
 }
 
 struct App {

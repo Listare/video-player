@@ -6,12 +6,16 @@ edition = "2024"
 [workspace]
 members = [
     "crates/video-player-core",
+    "crates/video-player-ui",
     "crates/video-player-wgpu-27",
     "crates/video-player-wgpu-30",
     "crates/video-player-egui",
     "crates/video-player-iced",
 ]
 resolver = "3"
+
+[workspace.dependencies]
+pollster = "0.4"
 
 [features]
 default = []
@@ -21,10 +25,10 @@ wgpu-30 = ["dep:video-player-wgpu-30", "core"]
 # Convenience aliases without the hyphen.
 wgpu27 = ["wgpu-27"]
 wgpu30 = ["wgpu-30"]
-egui = ["dep:video-player-egui", "wgpu-30"]
-iced = ["dep:video-player-iced", "wgpu-27"]
-egui-runner = ["egui", "video-player-egui/runner"]
-iced-runner = ["iced", "video-player-iced/runner"]
+egui = ["dep:video-player-ui", "dep:video-player-egui", "wgpu-30"]
+iced = ["dep:video-player-ui", "dep:video-player-iced", "wgpu-27"]
+# Enable the built-in standalone window runner for whichever GUI crate is enabled.
+runner = ["video-player-egui?/runner", "video-player-iced?/runner"]
 tracing = [
     "video-player-core?/tracing",
     "video-player-wgpu-27?/tracing",
@@ -39,8 +43,11 @@ video-player-wgpu-27 = { path = "crates/video-player-wgpu-27", optional = true }
 video-player-wgpu-30 = { path = "crates/video-player-wgpu-30", optional = true }
 video-player-egui = { path = "crates/video-player-egui", optional = true }
 video-player-iced = { path = "crates/video-player-iced", optional = true }
+video-player-ui = { path = "crates/video-player-ui", optional = true }
 
 [dev-dependencies]
+pollster.workspace = true
+anyhow = "1"
 clap = { version = "4.6.10", features = ["derive"] }
 egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
@@ -49,8 +56,10 @@ tracing = "0.1"
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "x11", "wayland", "thread-pool"] }
 iced_widget = { version = "0.14.2", features = ["wgpu"] }
 serde_json = "1"
-tracing-subscriber = "0.3.23"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 winit = "0.30"
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
+wgpu27 = { package = "wgpu", version = "27.0.1", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
 
 [[example]]
 name = "play"
@@ -62,44 +71,46 @@ required-features = ["egui", "tracing"]
 
 [[example]]
 name = "iced_player"
-required-features = ["iced-runner", "tracing"]
+required-features = ["iced", "runner", "tracing"]
 
 [[example]]
 name = "minimal_egui"
-required-features = ["egui-runner"]
+required-features = ["egui", "runner"]
 
 [[example]]
 name = "minimal_iced"
-required-features = ["iced-runner"]
+required-features = ["iced", "runner"]
 
 [[example]]
 name = "custom_controls_egui"
-required-features = ["egui-runner"]
+required-features = ["egui", "runner"]
 
 [[example]]
 name = "custom_controls_iced"
-required-features = ["iced-runner"]
+required-features = ["iced", "runner"]
 
 [[example]]
 name = "customized_egui"
-required-features = ["egui-runner"]
+required-features = ["egui", "runner"]
 
 [[example]]
 name = "customized_iced"
-required-features = ["iced-runner"]
+required-features = ["iced", "runner"]
 
 [[example]]
 name = "switch_source_egui"
-required-features = ["egui-runner"]
+required-features = ["egui", "runner"]
 
 [[example]]
 name = "switch_source_iced"
-required-features = ["iced-runner"]
+required-features = ["iced", "runner"]
 
 [[example]]
 name = "refresh_source_iced"
-required-features = ["iced-runner"]
+required-features = ["iced", "runner"]
 
 [[example]]
 name = "refresh_source_egui"
-required-features = ["egui-runner"]
+required-features = ["egui", "runner"]
+[package.metadata.docs.rs]
+all-features = true

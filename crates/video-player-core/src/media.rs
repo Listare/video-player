@@ -1,73 +1,69 @@
 use std::{ffi::CString, path::Path, time::Duration};
 
-use crate::{Decoder, Error, HardwareAcceleration, HardwareBackend, PlayerOptions};
+use crate::{Decoder, Error, HardwareBackend};
 
 /// Metadata for the video stream selected by FFmpeg during probing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VideoStreamInfo {
     /// FFmpeg's codec name, such as `h264`, `hevc`, or `av1`.
     pub codec: String,
+    /// Codec profile name when reported by FFmpeg.
     pub profile: Option<String>,
+    /// Probed width and height in pixels, if known.
     pub dimensions: Option<(u32, u32)>,
 }
 
 /// Decoder capabilities reported by the FFmpeg shim for one input.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DecodeCapabilities {
+    /// Whether FFmpeg advertises a software decoder for this stream.
     pub software: bool,
-    pub vulkan: bool,
-    pub vaapi: bool,
-    pub d3d12: bool,
+    devices: u32,
 }
 
 impl DecodeCapabilities {
     fn from_bits(bits: u32) -> Self {
         Self {
             software: bits & 1 != 0,
-            vulkan: bits & (1 << 1) != 0,
-            vaapi: bits & (1 << 2) != 0,
-            d3d12: bits & (1 << 3) != 0,
+            devices: bits & !1,
         }
+    }
+
+    /// Codec support only. Device creation and frame import can still fail.
+    pub fn backends(self) -> impl Iterator<Item = HardwareBackend> {
+        HardwareBackend::ALL
+            .into_iter()
+            .filter(move |&backend| self.devices & (1 << backend as i32) != 0)
     }
 }
 
-/// A playback policy for one decoder backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
+/// A single decode path. Opening this method never tries another backend or transfer mode.
 pub enum DecodeMethod {
+    /// Decode on the CPU and upload the converted pixels.
     Software,
-    VulkanVideo,
-    /// If readback is allowed, the player still prefers direct texture import.
-    Vaapi {
-        allow_readback: bool,
-    },
-    /// If readback is allowed, the player still prefers direct texture import.
-    D3d12 {
-        allow_readback: bool,
-    },
+    /// Import a hardware frame directly into the renderer.
+    ZeroCopy(HardwareBackend),
+    /// Transfer a hardware frame to system memory before uploading it.
+    Readback(HardwareBackend),
 }
 
 impl DecodeMethod {
-    /// Apply the selected decoder and readback policy to the playback options.
-    pub fn apply(self, mut options: PlayerOptions) -> PlayerOptions {
-        let hardware_policy = |allow_readback| {
-            if allow_readback {
-                HardwareAcceleration::RequireHardware
-            } else {
-                HardwareAcceleration::Required
-            }
-        };
-        (options.hardware, options.hardware_backend) = match self {
-            Self::Software => (HardwareAcceleration::Disabled, HardwareBackend::Auto),
-            Self::VulkanVideo => (HardwareAcceleration::Required, HardwareBackend::Vulkan),
-            Self::Vaapi { allow_readback } => {
-                (hardware_policy(allow_readback), HardwareBackend::Vaapi)
-            }
-            Self::D3d12 { allow_readback } => {
-                (hardware_policy(allow_readback), HardwareBackend::D3d12)
-            }
-        };
-        options
+    /// Whether pixels stay on the GPU through conversion.
+    pub fn is_zero_copy(self) -> bool {
+        matches!(self, Self::ZeroCopy(_))
+    }
+    /// Whether the decoder uses a hardware device.
+    pub fn is_hardware(self) -> bool {
+        self != Self::Software
+    }
+
+    /// The concrete device type, or None for software decoding.
+    pub fn backend(self) -> Option<HardwareBackend> {
+        match self {
+            Self::Software => None,
+            Self::ZeroCopy(b) | Self::Readback(b) => Some(b),
+        }
     }
 }
 
@@ -102,6 +98,7 @@ pub struct InputOptions {
 }
 
 impl InputOptions {
+    /// Start with the default FFmpeg input settings.
     pub fn new() -> Self {
         Self::default()
     }
@@ -112,16 +109,19 @@ impl InputOptions {
         self
     }
 
+    /// Set the HTTP Referer header for this source.
     pub fn with_referer(mut self, referer: impl Into<String>) -> Self {
         self.referer = Some(referer.into());
         self
     }
 
+    /// Set the HTTP User-Agent header for this source.
     pub fn with_user_agent(mut self, agent: impl Into<String>) -> Self {
         self.user_agent = Some(agent.into());
         self
     }
 
+    /// Append a header name and value to the HTTP request.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
@@ -328,22 +328,27 @@ impl MediaInput {
         })
     }
 
+    /// Metadata for the video stream selected during probing.
     pub fn video(&self) -> &VideoStreamInfo {
         &self.video
     }
 
+    /// Container duration, if the source reports one.
     pub fn duration(&self) -> Option<Duration> {
         self.decoder.duration()
     }
 
+    /// Decoder support reported by the linked FFmpeg build.
     pub fn capabilities(&self) -> DecodeCapabilities {
         self.capabilities
     }
 
+    /// Take ownership of the open decoder, stream metadata and decoder capabilities.
     pub fn into_parts(self) -> (Decoder, VideoStreamInfo, DecodeCapabilities) {
         (self.decoder, self.video, self.capabilities)
     }
 
+    #[doc(hidden)]
     pub fn from_parts(
         decoder: Decoder,
         video: VideoStreamInfo,

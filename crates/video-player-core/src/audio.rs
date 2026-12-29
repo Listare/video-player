@@ -29,30 +29,32 @@ impl AudioOutput {
         })
     }
 
+    /// Resume the output queue.
     pub fn play(&self) {
         self.sink.play();
     }
 
+    /// Pause output without discarding queued samples.
     pub fn pause(&self) {
         self.sink.pause();
     }
 
+    /// Set the linear gain of the current sink.
     pub fn set_volume(&self, volume: f32) {
         self.sink.set_volume(volume);
     }
 
+    /// Set the playback rate and pitch multiplier.
     pub fn set_speed(&self, speed: f32) {
         self.sink.set_speed(speed);
     }
 
-    pub fn empty(&self) -> bool {
-        self.sink.empty()
-    }
-
+    /// Number of queued rodio sources, including the active one.
     pub fn len(&self) -> usize {
         self.sink.len()
     }
 
+    /// Whether the last queued source has drained.
     pub fn is_empty(&self) -> bool {
         self.sink.empty()
     }

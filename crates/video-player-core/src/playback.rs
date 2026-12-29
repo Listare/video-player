@@ -1,28 +1,61 @@
 use std::time::{Duration, Instant};
 
-use crate::{DecodePath, InputCounters};
+use crate::{DecodeMethod, InputCounters};
+
+/// Minimal playback operations the shared controller needs from a player.
+#[doc(hidden)]
+pub trait PlaybackBackend {
+    type Error;
+
+    fn play(&mut self);
+    fn pause(&mut self);
+    fn is_playing(&self) -> bool;
+    fn is_finished(&self) -> bool;
+    fn is_seeking(&self) -> bool;
+    fn position(&self) -> Duration;
+    fn duration(&self) -> Option<Duration>;
+    fn speed(&self) -> f32;
+    fn set_speed(&mut self, speed: f32) -> Result<(), Self::Error>;
+    fn volume(&self) -> f32;
+    fn set_volume(&mut self, volume: f32) -> Result<(), Self::Error>;
+    fn seek(&mut self, position: Duration) -> Result<(), Self::Error>;
+    fn status(&self) -> PlaybackStatus;
+    fn video_buffered(&self) -> Duration;
+    fn audio_buffered(&self) -> Option<Duration>;
+    fn delivered_video_frames(&self) -> u64;
+}
 
 /// State of the playback clock and decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PlaybackStatus {
+    /// Playback is paused.
     Paused,
     /// The playback clock is running and the decoded video buffer is empty.
     Buffering,
+    /// The playback clock is advancing.
     Playing,
+    /// The player is locating a frame for a new position.
     Seeking,
+    /// The input ended and the buffered frames have drained.
     Finished,
+    /// Playback stopped after an error.
     Failed,
 }
 
 /// Frame metadata that can be copied into UI messages without keeping its GPU texture alive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VideoFrameInfo {
+    /// Presentation time relative to the start of the media.
     pub position: Duration,
+    /// Time the frame should remain visible at normal speed.
     pub duration: Duration,
+    /// Visible width in pixels after cropping.
     pub width: u32,
+    /// Visible height in pixels after cropping.
     pub height: u32,
-    pub path: DecodePath,
+    /// Decode and transfer path that produced this frame.
+    pub path: DecodeMethod,
 }
 
 /// Bytes received by the demuxer and recent playback input rates.
@@ -45,10 +78,15 @@ pub struct InputStats {
 /// A snapshot of playback progress, buffering, and decoded output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlaybackInfo {
+    /// Current state of the playback clock.
     pub status: PlaybackStatus,
+    /// Elapsed media time at the time of the snapshot.
     pub position: Duration,
+    /// Total media length, if known.
     pub duration: Option<Duration>,
+    /// Playback rate relative to normal speed.
     pub speed: f32,
+    /// Linear audio gain, with 1.0 representing unity gain.
     pub volume: f32,
     /// Remaining media time until the end of the most recently decoded video frame.
     pub video_buffered: Duration,
@@ -57,18 +95,23 @@ pub struct PlaybackInfo {
     pub audio_buffered: Option<Duration>,
     /// Decoded frames still queued to be returned by the player.
     pub queued_video_frames: usize,
+    /// Number of video frames decoded, including frames skipped before presentation.
     pub decoded_video_frames: u64,
+    /// Number of video frames returned to the application.
     pub delivered_video_frames: u64,
     /// Frames skipped because pixel conversion missed their display interval.
     pub skipped_video_frames: u64,
     /// Runtime automatic decoder switches since playback started.
     pub auto_decode_switches: u32,
+    /// Most recently prepared frame, which may be ahead of the playback clock.
     pub last_decoded_frame: Option<VideoFrameInfo>,
+    /// Cumulative input counts and recent transfer rates.
     pub input: InputStats,
 }
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Tracks compressed input and I/O throughput over one-second intervals.
 pub struct InputMeter {
     start: Instant,
     baseline: InputCounters,
@@ -77,6 +120,7 @@ pub struct InputMeter {
 }
 
 impl InputMeter {
+    /// Start measuring from the current demuxer counters.
     pub fn new(now: Instant, counters: InputCounters) -> Self {
         Self {
             start: now,
@@ -86,6 +130,7 @@ impl InputMeter {
         }
     }
 
+    /// Commit a new rate sample once a full interval has elapsed.
     pub fn sample(&mut self, now: Instant, counters: InputCounters) {
         if now.duration_since(self.start) < SAMPLE_INTERVAL {
             return;
@@ -97,6 +142,7 @@ impl InputMeter {
         self.baseline = counters;
     }
 
+    /// Read current counters and rates without changing the sampling baseline.
     pub fn stats(&self, now: Instant, counters: InputCounters) -> InputStats {
         let io_bytes_read = u64::try_from(counters.io_bytes_read).ok();
         let elapsed = now.duration_since(self.start);

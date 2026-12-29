@@ -1,23 +1,29 @@
 //! Configured default controls: top bar, popup volume, auto-hide with fade,
-//! Chinese strings, fullscreen/statistics buttons and a custom palette.
+//! fullscreen/statistics buttons and a custom palette.
 //!
 //! ```sh
-//! cargo run --features egui-runner --example customized_egui -- video.mp4
+//! cargo run --features "egui runner" --example customized_egui -- video.mp4
 //! ```
 
+use anyhow::{Result, anyhow};
+use clap::Parser;
+use std::path::PathBuf;
 use video_player::egui::{
-    ControlPosition, Controls, OverlayColors, PlayerRequest, PlayerTheme, Strings, VolumeStyle,
-    palette, rgb, runner,
+    ControlPosition, Controls, OverlayColors, PlayerRequest, PlayerTheme, Rgb, VolumeStyle, runner,
 };
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = std::env::args()
-        .nth(1)
-        .ok_or("usage: customized_egui <source>")?;
-    let mut custom_palette = *palette(PlayerTheme::Dark);
-    custom_palette.accent = rgb(0x9ecbff);
+#[derive(Parser)]
+struct Cli {
+    /// Local media path or FFmpeg URL.
+    source: PathBuf,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut custom_palette = *PlayerTheme::Dark.palette();
+    custom_palette.accent = Rgb::from_hex(0x9ecbff);
     let overlay = OverlayColors {
-        bar: rgb(0x101820),
+        bar: Rgb::from_hex(0x101820),
         bar_alpha: 190,
         ..Default::default()
     };
@@ -34,10 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         theme: PlayerTheme::Dark,
         palette: Some(custom_palette),
         overlay,
-        strings: Strings::chinese(),
         ..Default::default()
     };
-    let summary = runner::run(PlayerRequest::new(source), options)?;
+    let summary =
+        runner::run(PlayerRequest::new(cli.source), options).map_err(|error| anyhow!("{error}"))?;
     println!("presented {} frames", summary.frames);
     Ok(())
 }

@@ -4,19 +4,29 @@ version = "0.1.0"
 edition = "2024"
 
 [lib]
+# The workspace API is documented through the video-player facade.
+doc = false
 name = "video_player_egui"
 path = "src/lib.rs"
 
 [features]
 default = []
-runner = ["dep:winit", "dep:egui-winit"]
+runner = ["dep:pollster", "dep:winit", "dep:egui-winit"]
 tracing = ["video-player-wgpu-30/tracing", "dep:tracing"]
 
 [dependencies]
+video-player-ui = { path = "../video-player-ui" }
+pollster = { workspace = true, optional = true }
 video-player-wgpu-30 = { path = "../video-player-wgpu-30" }
 egui = { version = "0.38.1", default-features = false }
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", optional = true, default-features = false, features = ["wayland", "x11"] }
 winit = { version = "0.30", optional = true }
+fontdb = "0.23"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 resvg = { version = "0.49", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+unic-langid = "0.9"
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
+[package.metadata.docs.rs]
+all-features = true

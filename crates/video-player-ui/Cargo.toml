@@ -1,0 +1,18 @@
+[package]
+name = "video-player-ui"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doc = false
+
+[features]
+iced = ["dep:iced_widget"]
+
+[dependencies]
+video-player-core = { path = "../video-player-core" }
+# Keep Icon::view available without an extension trait for iced applications.
+iced_widget = { version = "0.14.2", optional = true, default-features = false, features = ["svg"] }
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+sys-locale = "0.3"

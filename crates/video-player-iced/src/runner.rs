@@ -90,11 +90,7 @@ use iced_widget::{
     renderer::wgpu as iced_wgpu,
 };
 
-use crate::{
-    DefaultSelectionHooks, MediaInput, Player, PlayerRequest, SelectionHooks, playback_backends,
-    preferred_display_adapter, request_render_device, select_player, select_player_with_hooks,
-    surface_adapters, wgpu,
-};
+use crate::{DefaultSelectionHooks, MediaInput, Player, PlayerRequest, SelectionHooks};
 
 // iced creates the compositor on the event-loop thread. The player also
 // stays on that thread because it owns the audio stream.
@@ -136,6 +132,8 @@ pub fn request() -> Option<PlayerRequest> {
     REQUEST.with_borrow(Clone::clone)
 }
 
+// Required by the public Renderer implementation of compositor::Default.
+#[doc(hidden)]
 pub struct Compositor {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -154,57 +152,40 @@ impl Compositor {
         let input = REQUEST
             .with_borrow(Clone::clone)
             .ok_or("missing playback request")?;
-        let backends = playback_backends(input.options);
+        let backends = input.selection.backends();
         let descriptor = wgpu::InstanceDescriptor {
             backends,
             ..Default::default()
         };
         let instance = wgpu::Instance::new(&descriptor);
         let surface = instance.create_surface(wgpu::SurfaceTarget::Window(Box::new(window)))?;
-        let adapters = surface_adapters(&instance, &surface, input.options).await?;
+        let adapters = input
+            .selection
+            .surface_adapters(&instance, &surface)
+            .await?;
         let descriptor = wgpu::DeviceDescriptor::default();
-        let (player, adapter, device, queue) = if input.options.auto_decode.is_some() {
-            let Some(adapter) = preferred_display_adapter(&adapters).cloned() else {
-                return Err("no GPU adapter can present to the iced window".into());
-            };
-            let (device, queue) =
-                request_render_device(&adapter, &descriptor, input.options).await?;
-            let opened = match MediaInput::open_with_options(&input.source, &input.media) {
-                Ok(media) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::info!(video = ?media.video(), "Probed video stream");
-                    Player::open_input_auto(
-                        media,
-                        &device,
-                        &queue,
-                        Some(&adapter),
-                        &adapters,
-                        input.options,
-                    )
-                }
-                Err(error) => Err(error),
-            };
-            match opened {
-                Ok(player) => (Ok(player), adapter, device, queue),
-                Err(error) => (Err(error.to_string()), adapter, device, queue),
-            }
-        } else {
+        let (player, adapter, device, queue) = {
             let mut hooks = SELECTION_HOOKS.with_borrow_mut(Option::take);
             let prepared = match MediaInput::open_with_options(&input.source, &input.media) {
                 Ok(media) => {
                     #[cfg(feature = "tracing")]
                     tracing::info!(video = ?media.video(), "Probed video stream");
                     if let Some(hooks) = hooks.as_mut() {
-                        select_player_with_hooks(
-                            media,
-                            &adapters,
-                            &descriptor,
-                            input.options,
-                            hooks.as_mut(),
-                        )
-                        .await
+                        input
+                            .selection
+                            .select_player_with_hooks(
+                                media,
+                                &adapters,
+                                &descriptor,
+                                input.options,
+                                hooks.as_mut(),
+                            )
+                            .await
                     } else {
-                        select_player(media, &adapters, &descriptor, input.options).await
+                        input
+                            .selection
+                            .select_player(media, &adapters, &descriptor, input.options)
+                            .await
                     }
                 }
                 Err(error) => Err(error),

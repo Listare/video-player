@@ -2,24 +2,31 @@
 //! custom palette, fullscreen/statistics buttons and a custom control button.
 //!
 //! ```sh
-//! cargo run --features iced-runner --example customized_iced -- video.mp4
+//! cargo run --features "iced runner" --example customized_iced -- video.mp4
 //! ```
 
+use clap::Parser;
 use iced::{
     Element, Fill, Subscription, Task,
     widget::{container, row, text},
     window,
 };
+use std::path::PathBuf;
 use video_player::iced::{
     ControlPosition, Controls, Icon, InitialState, OverlayColors, PlayerAction, PlayerRequest,
-    PlayerTheme, Strings, VideoMessage, VideoPlayer, VolumeStyle, palette, rgb, runner,
+    PlayerTheme, Rgb, VideoMessage, VideoPlayer, VolumeStyle, runner,
 };
 
-fn main() -> iced::Result {
-    let source = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "video.mp4".into());
-    runner::run(PlayerRequest::new(source), || {
+#[derive(Parser)]
+struct Cli {
+    /// Local media path or FFmpeg URL.
+    #[arg(default_value = "video.mp4")]
+    source: PathBuf,
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    runner::run(PlayerRequest::new(cli.source), || {
         iced::application(App::new, App::update, App::view)
             .title(|_: &App| "video-player — customized iced".into())
             .subscription(App::subscription)
@@ -28,7 +35,8 @@ fn main() -> iced::Result {
                 ..Default::default()
             })
             .run()
-    })
+    })?;
+    Ok(())
 }
 
 struct App {
@@ -61,10 +69,10 @@ impl App {
                 {
                     match prepared {
                         Ok(player) => {
-                            let mut custom_palette = *palette(PlayerTheme::Dark);
-                            custom_palette.accent = rgb(0x9ecbff);
+                            let mut custom_palette = *PlayerTheme::Dark.palette();
+                            custom_palette.accent = Rgb::from_hex(0x9ecbff);
                             let overlay = OverlayColors {
-                                bar: rgb(0x101820),
+                                bar: Rgb::from_hex(0x101820),
                                 bar_alpha: 190,
                                 ..Default::default()
                             };
@@ -82,9 +90,9 @@ impl App {
                                         .with_scale(1.1),
                                 )
                                 .theme(PlayerTheme::Dark)
+                                .language("zh-CN".parse().expect("valid language identifier"))
                                 .palette(custom_palette)
                                 .overlay(overlay)
-                                .strings(Strings::chinese())
                                 .custom_action(
                                     Icon::PictureInPicture2,
                                     "画中画",

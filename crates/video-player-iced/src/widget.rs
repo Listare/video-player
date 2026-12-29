@@ -9,9 +9,7 @@ use iced_widget::{
     shader::{Pipeline, Primitive, Program, Viewport},
 };
 
-use video_player_wgpu_27::{
-    Error, Player, VideoFrame, VideoPassLayout, VideoRect, VideoRenderer, wgpu,
-};
+use video_player_wgpu_27::{Error, Player, VideoFrame, VideoPassLayout, VideoRect, VideoRenderer};
 
 /// A video widget tied to one iced wgpu renderer.
 #[derive(Default)]

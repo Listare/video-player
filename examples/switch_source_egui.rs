@@ -1,25 +1,33 @@
 //! Switch media sources and retry errors with custom egui controls.
 //!
 //! ```sh
-//! cargo run --features egui-runner --example switch_source_egui -- first.mp4 second.mp4
+//! cargo run --features "egui runner" --example switch_source_egui -- first.mp4 second.mp4
 //! ```
 
+use anyhow::{Result, anyhow};
+use clap::Parser;
+use std::path::PathBuf;
 use video_player::egui::{
-    Controls, InitialState, PlayerRequest, Strings,
+    Controls, InitialState, PlayerRequest,
     runner::{self, RunnerOptions},
 };
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let first = args
-        .next()
-        .ok_or("usage: switch_source_egui <first> [second]")?;
-    let next = args.next();
+#[derive(Parser)]
+struct Cli {
+    /// Initial media path or FFmpeg URL.
+    first: PathBuf,
+    /// Optional media source to switch to.
+    next: Option<PathBuf>,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let first = cli.first;
+    let next = cli.next;
     let mut options = RunnerOptions {
         title: "video-player — switch source".into(),
         controls: Controls::hidden(),
         initial: InitialState::playing(),
-        strings: Strings::chinese(),
         ..Default::default()
     };
     options.custom_ui = Some(Box::new(move |ui, video, renderer| {
@@ -30,7 +38,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 let device = video.player().expect("player is open").device().clone();
                 let queue = video.player().expect("player is open").queue().clone();
-                if let Err(error) = video.set_source(PlayerRequest::new(next), &device, &queue) {
+                if let Err(error) =
+                    video.set_source(PlayerRequest::new(next.clone()), &device, &queue)
+                {
                     eprintln!("切换失败: {error}");
                 }
             }
@@ -46,7 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         video.show(ui, size, renderer)?;
         Ok(())
     }));
-    let summary = runner::run(PlayerRequest::new(first), options)?;
+    let summary =
+        runner::run(PlayerRequest::new(first), options).map_err(|error| anyhow!("{error}"))?;
     println!("presented {} frames", summary.frames);
     Ok(())
 }

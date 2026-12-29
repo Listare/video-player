@@ -2,12 +2,14 @@
 //! error/retry flow.
 //!
 //! ```sh
-//! cargo run --features iced-runner --example refresh_source_iced -- expired.mp4 fresh.mp4
+//! cargo run --features "iced runner" --example refresh_source_iced -- expired.mp4 fresh.mp4
 //! ```
 
+use clap::Parser;
 use iced::{Element, Fill, Subscription, Task, window};
+use std::path::PathBuf;
 use video_player::iced::{
-    InitialState, PlaybackEvent, PlayerRequest, SourceProvider, SourceReason, SourceState,
+    InitialState, PlaybackEvent, PlayerRequest, SourceProvider, SourceResolveReason, SourceState,
     VideoMessage, VideoPlayer,
 };
 
@@ -18,10 +20,10 @@ struct TemporaryUrlProvider {
 }
 
 impl SourceProvider for TemporaryUrlProvider {
-    fn resolve(&mut self, reason: SourceReason) -> SourceState {
+    fn resolve(&mut self, reason: SourceResolveReason) -> SourceState {
         match reason {
-            SourceReason::Initial => SourceState::Ready(self.initial.clone()),
-            SourceReason::Retry | SourceReason::Reconnect => {
+            SourceResolveReason::Initial => SourceState::Ready(self.initial.clone()),
+            SourceResolveReason::Retry | SourceResolveReason::Reconnect => {
                 if self.retry_pending {
                     self.retry_pending = false;
                     SourceState::Ready(self.fresh.clone())
@@ -39,12 +41,20 @@ impl SourceProvider for TemporaryUrlProvider {
     }
 }
 
-fn main() -> iced::Result {
-    let mut args = std::env::args().skip(1);
-    let expired = args.next().unwrap_or_else(|| "missing.mp4".into());
-    let fresh = args
-        .next()
-        .unwrap_or_else(|| "NeverGonnaGiveYouUp.mp4".into());
+#[derive(Parser)]
+struct Cli {
+    /// Initial (possibly expired) media path or URL.
+    #[arg(default_value = "missing.mp4")]
+    expired: PathBuf,
+    /// Fresh media path or URL used after a retry.
+    #[arg(default_value = "NeverGonnaGiveYouUp.mp4")]
+    fresh: PathBuf,
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let expired = cli.expired;
+    let fresh = cli.fresh;
     iced::application(
         move || App::new(expired.clone(), fresh.clone()),
         App::update,
@@ -56,7 +66,8 @@ fn main() -> iced::Result {
         size: iced::Size::new(1100.0, 660.0),
         ..Default::default()
     })
-    .run()
+    .run()?;
+    Ok(())
 }
 
 struct App {
@@ -69,7 +80,7 @@ enum Message {
 }
 
 impl App {
-    fn new(expired: String, fresh: String) -> Self {
+    fn new(expired: PathBuf, fresh: PathBuf) -> Self {
         let provider = TemporaryUrlProvider {
             initial: PlayerRequest::new(expired),
             fresh: PlayerRequest::new(fresh),

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [lib]
+# The workspace API is documented through the video-player facade.
+doc = false
 name = "video_player_core"
 path = "src/lib.rs"
 
@@ -21,3 +23,5 @@ tracing = { version = "0.1", default-features = false, features = ["std"], optio
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"
+[package.metadata.docs.rs]
+all-features = true

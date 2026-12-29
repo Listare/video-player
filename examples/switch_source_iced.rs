@@ -1,9 +1,10 @@
 //! Switch media sources and retry errors in an iced application.
 //!
 //! ```sh
-//! cargo run --features iced-runner --example switch_source_iced -- first.mp4 second.mp4
+//! cargo run --features "iced runner" --example switch_source_iced -- first.mp4 second.mp4
 //! ```
 
+use clap::Parser;
 use std::path::PathBuf;
 
 use iced::{
@@ -13,11 +14,19 @@ use iced::{
 };
 use video_player::iced::{InitialState, PlayerRequest, VideoMessage, VideoPlayer, runner};
 
-fn main() -> iced::Result {
-    let mut args = std::env::args().skip(1);
-    let first = args.next().unwrap_or_else(|| "video.mp4".into());
-    let next = args.next().map(PathBuf::from);
-    let request = PlayerRequest::new(&first);
+#[derive(Parser)]
+struct Cli {
+    /// Initial media path or FFmpeg URL.
+    #[arg(default_value = "video.mp4")]
+    first: PathBuf,
+    /// Optional media source to switch to.
+    next: Option<PathBuf>,
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let request = PlayerRequest::new(cli.first);
+    let next = cli.next;
     runner::run(request, move || {
         iced::application(move || App::new(next.clone()), App::update, App::view)
             .title(|_: &App| "video-player — switch source".into())
@@ -27,7 +36,8 @@ fn main() -> iced::Result {
                 ..Default::default()
             })
             .run()
-    })
+    })?;
+    Ok(())
 }
 
 struct App {

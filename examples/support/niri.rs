@@ -23,7 +23,7 @@ pub fn compact_async(enter: bool, width: f64, height: f64, title_hint: Option<&s
         .name("niri-compact".into())
         .spawn(move || {
             if let Err(error) = linux::place(&socket, enter, width, height, title_hint.as_deref()) {
-                eprintln!("niri compact failed: {error}");
+                eprintln!("niri compact failed: {error:#}");
             }
         });
 }
@@ -33,6 +33,7 @@ pub fn compact_async(_enter: bool, _width: f64, _height: f64, _title_hint: Optio
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use anyhow::{Context, Result, anyhow, bail};
     use std::{
         ffi::OsStr,
         io::{BufRead, BufReader, Write},
@@ -49,9 +50,9 @@ mod linux {
         width: f64,
         height: f64,
         title_hint: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let id = window_id(socket, title_hint)?;
-        let action = |name: &str, fields: Value| -> Result<Value, String> {
+        let action = |name: &str, fields: Value| -> Result<Value> {
             request(socket, json!({"Action": {name: fields}}))
         };
         if enter {
@@ -87,7 +88,7 @@ mod linux {
         Ok(())
     }
 
-    fn window_id(socket: &OsStr, title_hint: Option<&str>) -> Result<u64, String> {
+    fn window_id(socket: &OsStr, title_hint: Option<&str>) -> Result<u64> {
         let pid = u64::from(std::process::id());
         for _ in 0..8 {
             let windows = request(socket, json!("Windows"))?;
@@ -106,10 +107,10 @@ mod linux {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        Err("niri: could not find the player window".into())
+        bail!("niri: could not find the player window")
     }
 
-    fn tile_size(socket: &OsStr, id: u64, width: f64, height: f64) -> Result<(f64, f64), String> {
+    fn tile_size(socket: &OsStr, id: u64, width: f64, height: f64) -> Result<(f64, f64)> {
         let mut actual = (width, height);
         for _ in 0..6 {
             let windows = request(socket, json!("Windows"))?;
@@ -132,18 +133,19 @@ mod linux {
         Ok(actual)
     }
 
-    fn request(socket: &OsStr, body: Value) -> Result<Value, String> {
-        let mut connection = UnixStream::connect(socket).map_err(|error| error.to_string())?;
+    fn request(socket: &OsStr, body: Value) -> Result<Value> {
+        let mut connection = UnixStream::connect(socket).context("niri: IPC connect failed")?;
         let _ = connection.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = connection.set_write_timeout(Some(Duration::from_millis(250)));
-        writeln!(connection, "{body}").map_err(|error| error.to_string())?;
+        writeln!(connection, "{body}").context("niri: IPC write failed")?;
         let mut line = String::new();
         BufReader::new(connection)
             .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
-        let mut result: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+            .context("niri: IPC read failed")?;
+        let mut result: Value =
+            serde_json::from_str(&line).context("niri: invalid IPC response")?;
         if result.get("Ok").is_none() {
-            return Err(result["Err"].to_string());
+            return Err(anyhow!(result["Err"].to_string()));
         }
         Ok(result["Ok"].take())
     }

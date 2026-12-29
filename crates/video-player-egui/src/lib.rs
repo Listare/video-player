@@ -1,29 +1,39 @@
+#![warn(missing_docs)]
+
 //! Native GPU texture widget and a builder-driven player UI for egui 0.38 and
 //! egui-wgpu, using wgpu 30.
 
+#[doc(no_inline)]
 pub use video_player_wgpu_30::*;
 
-#[path = "../../../shared/ui/config.rs"]
-mod config;
-#[path = "../../../shared/ui/control.rs"]
-mod control;
-#[path = "../../../shared/ui/icon_data.rs"]
-mod icon_data;
+pub use video_player_ui::control;
+pub use video_player_ui::{
+    ControlPosition, Controls, Icon, InitialState, KeyChord, KeyCode, Keymap, OverlayColors,
+    Palette, PlaybackEvent, PlaybackState, PlaybackStatusKind, PlayerAction, PlayerTheme, Rgb,
+    SEEK_STEP, SEEK_STEP_LARGE, SPEEDS, ShortcutAction, Speed, VOLUME_STEP, VolumeStyle,
+    format_time,
+};
 
 pub mod fonts;
 mod icons;
 mod player;
 #[cfg(feature = "runner")]
 pub mod runner;
+mod surface;
 mod widget;
 
-pub use config::{
-    ControlPosition, Controls, InitialState, KeyChord, KeyCode, Keymap, OverlayColors, Palette,
-    PlaybackEvent, PlaybackState, PlaybackStatusKind, PlayerAction, PlayerTheme, Rgb, SEEK_STEP,
-    SEEK_STEP_LARGE, SPEEDS, ShortcutAction, Speed, Strings, VOLUME_STEP, VolumeStyle, format_time,
-    palette, rgb,
-};
-pub use fonts::{install_cjk_font_provider, install_fallback_font, system_cjk_font_path};
-pub use icons::{Icon, IconCache};
-pub use player::{ErrorUiContext, VideoPlayer, VideoPlayerBuilder};
-pub use widget::VideoWidget;
+// Keep the facade's inline documentation limited to this layer.
+#[doc(hidden)]
+pub mod api {
+    pub use crate::fonts;
+    pub use crate::icons::IconCache;
+    pub use crate::player::{ErrorUiContext, VideoPlayer, VideoPlayerBuilder};
+    #[cfg(feature = "runner")]
+    pub use crate::runner;
+    pub use crate::surface::surface_config;
+    pub use crate::widget::VideoWidget;
+}
+
+#[doc(no_inline)]
+pub use crate::fonts::{install_cjk_font_provider, install_fallback_font, system_cjk_font_path};
+pub use api::*;

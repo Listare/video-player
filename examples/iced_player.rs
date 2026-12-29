@@ -3,58 +3,32 @@
 //! bundled runner selects the decode device and shares it with iced.
 //!
 //! ```sh
-//! cargo run --features "iced-runner tracing" --example iced_player -- video.mp4
+//! cargo run --features "iced runner tracing" --example iced_player -- video.mp4
 //! ```
 
 #[path = "support/niri.rs"]
 mod niri;
 
-use backend::{HardwareAcceleration, HardwareBackend, InputOptions, PlayerOptions};
-use clap::{
-    Parser,
-    builder::{PossibleValuesParser, TypedValueParser},
-};
+#[path = "support/decoding.rs"]
+mod decoding;
+
+#[path = "support/media.rs"]
+mod media;
+
+use backend::{AutoDecodeOptions, InputOptions, PlayerOptions, SelectionOptions};
+use clap::Parser;
 use iced::{
     Center, Element, Fill, Subscription, Task,
     widget::{button, column, container, text},
     window,
 };
-use std::path::PathBuf;
 use tracing::{info, warn};
 use video_player::iced::{
-    AutoDecodeOptions, Controls, DecoderCandidate, Error as PlayerError, Icon, InitialState,
-    OpenedPlayer, PlaybackStatusKind, PlayerAction, PlayerRequest, PlayerTheme, SelectionHooks,
-    Strings, VideoMessage, VideoPlayer, format_time, runner,
+    Controls, DecoderCandidate, Error as PlayerError, Icon, InitialState, OpenedPlayer,
+    PlayerAction, PlayerRequest, PlayerTheme, SelectionHooks, VideoMessage, VideoPlayer,
+    format_time, runner,
 };
 use video_player::wgpu27 as backend;
-
-fn parse_hw_backend(s: &str) -> Result<HardwareBackend, String> {
-    Ok(match s {
-        "auto" => HardwareBackend::Auto,
-        "vulkan" => HardwareBackend::Vulkan,
-        "vaapi" => HardwareBackend::Vaapi,
-        "d3d12" => HardwareBackend::D3d12,
-        _ => return Err("--hw-backend expects auto, vulkan, vaapi or d3d12".into()),
-    })
-}
-
-fn parse_header(input: &str) -> Result<(String, String), String> {
-    let (name, value) = input
-        .split_once(':')
-        .ok_or("expected a field in NAME: VALUE form")?;
-    Ok((name.to_owned(), value.trim_matches([' ', '\t']).to_owned()))
-}
-
-fn parse_option(input: &str) -> Result<(String, String), String> {
-    let (name, value) = input
-        .split_once('=')
-        .ok_or("expected an option in NAME=VALUE form")?;
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("expected an option in NAME=VALUE form".into());
-    }
-    Ok((name.to_owned(), value.to_owned()))
-}
 
 struct LogSelection;
 
@@ -83,84 +57,39 @@ impl SelectionHooks for LogSelection {
     after_help = "Controls: Space play/pause · ↑/↓ volume · [/] speed · 0 reset speed · ←/→ seek 5s · Shift+←/→ seek 30s · Home restart · Esc quit"
 )]
 struct Cli {
-    /// Local media path or FFmpeg URL, such as https://example.com/video.mp4.
-    source: PathBuf,
-    /// HTTP Referer field.
-    #[arg(long, value_name = "URL")]
-    referer: Option<String>,
-    /// HTTP User-Agent field.
-    #[arg(long, value_name = "AGENT")]
-    user_agent: Option<String>,
-    /// Additional HTTP header, repeat for each field.
-    #[arg(long = "header", value_name = "NAME: VALUE", value_parser = parse_header)]
-    headers: Vec<(String, String)>,
-    /// Additional FFmpeg input option, repeat for each option, such as probesize=4194304.
-    #[arg(long = "option", value_name = "NAME=VALUE", value_parser = parse_option)]
-    ffmpeg_options: Vec<(String, String)>,
-    #[arg(long)]
-    mute: bool,
-    /// Try hardware decoders only, allowing GPU readback.
-    #[arg(long, group = "acceleration")]
-    require_hardware: bool,
-    /// Try only hardware paths that can import the decoded frame directly.
-    #[arg(long, group = "acceleration")]
-    require_zero_copy: bool,
-    /// Restrict hardware attempts to the selected backend.
-    #[arg(long, default_value = "auto", value_parser = PossibleValuesParser::new(["auto", "vulkan", "vaapi", "d3d12"]).map(|s| parse_hw_backend(&s).unwrap()))]
-    hw_backend: HardwareBackend,
-    /// Try software decoding only.
-    #[arg(long, group = "acceleration")]
-    software: bool,
-    /// Automatically choose the decode device/GPU and switch when performance drops.
-    #[arg(long)]
-    auto_decode: bool,
-    /// Minimum delivered FPS for automatic decode mode.
-    #[arg(long, requires = "auto_decode")]
-    auto_min_fps: Option<f32>,
+    #[command(flatten)]
+    media: media::MediaArgs,
+    #[command(flatten)]
+    selection: decoding::SelectionArgs,
 }
 
-fn main() -> iced::Result {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
     let args = Cli::parse();
     let media = InputOptions {
-        options: args.ffmpeg_options,
-        referer: args.referer,
-        user_agent: args.user_agent,
-        headers: args.headers,
+        options: args.media.ffmpeg_options,
+        referer: args.media.referer,
+        user_agent: args.media.user_agent,
+        headers: args.media.headers,
     };
     let options = PlayerOptions {
-        hardware: if args.require_hardware {
-            HardwareAcceleration::RequireHardware
-        } else if args.require_zero_copy {
-            HardwareAcceleration::Required
-        } else if args.software {
-            HardwareAcceleration::Disabled
-        } else {
-            HardwareAcceleration::Preferred
-        },
-        hardware_backend: args.hw_backend,
-        audio: !args.mute,
-        auto_decode: args.auto_decode.then(|| {
-            let mut auto = AutoDecodeOptions::default();
-            if let Some(min_fps) = args.auto_min_fps {
-                auto.min_fps = min_fps;
-            }
-            auto
-        }),
+        audio: !args.media.mute,
         ..Default::default()
     };
-    let request = PlayerRequest::new(args.source)
+    let request = PlayerRequest::new(args.media.source)
         .media(media)
-        .options(options);
+        .options(options)
+        .selection(args.selection.into());
     runner::run_with_hooks(request, LogSelection, || {
         iced::daemon(App::boot, App::update, App::view)
             .title(App::title)
             .subscription(App::subscription)
             .theme(|_: &App, _| iced::Theme::Dark)
             .run()
-    })
+    })?;
+    Ok(())
 }
 
 struct App {
@@ -304,7 +233,7 @@ impl App {
                         .with_stats(true),
                 )
                 .theme(PlayerTheme::Dark)
-                .strings(Strings::chinese())
+                .language("zh-CN".parse().expect("valid language identifier"))
                 .custom_action(Icon::Settings, "重载源", PlayerAction::Custom(1))
                 .stats_provider(|state, _info, _video| vec![format!("hook fps {:.1}", state.fps)])
                 .build()
@@ -338,15 +267,7 @@ impl App {
         let Some(state) = video.state() else {
             return "video-player — iced".into();
         };
-        let strings = video.strings();
-        let status = match state.status {
-            PlaybackStatusKind::Paused => &strings.status_paused,
-            PlaybackStatusKind::Buffering => &strings.status_buffering,
-            PlaybackStatusKind::Playing => &strings.status_playing,
-            PlaybackStatusKind::Seeking => &strings.status_seeking,
-            PlaybackStatusKind::Finished => &strings.status_finished,
-            PlaybackStatusKind::Failed => &strings.status_failed,
-        };
+        let status = format!("{:?}", state.status);
         let position = state
             .duration
             .map_or(state.position, |end| state.position.min(end));

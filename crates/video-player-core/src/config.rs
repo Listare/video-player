@@ -1,173 +1,92 @@
 use std::{num::NonZeroUsize, time::Duration};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum HardwareAcceleration {
-    Disabled,
-    #[default]
-    Preferred,
-    /// Require zero-copy rendering from hardware decode.
-    Required,
-    /// Require hardware decode, allowing a GPU readback and texture upload.
-    RequireHardware,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// A concrete FFmpeg 9 AVHWDeviceType.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
 pub enum HardwareBackend {
-    #[default]
-    Auto,
-    Vulkan,
-    Vaapi,
-    D3d12,
+    /// Video Decode and Presentation API for Unix.
+    Vdpau = 1,
+    /// NVIDIA CUDA hardware frames.
+    Cuda = 2,
+    /// Video Acceleration API (VA-API).
+    Vaapi = 3,
+    /// DirectX Video Acceleration 2.
+    Dxva2 = 4,
+    /// Intel Quick Sync Video.
+    Qsv = 5,
+    /// Apple VideoToolbox.
+    VideoToolbox = 6,
+    /// Direct3D 11 video acceleration.
+    D3d11va = 7,
+    /// Direct Rendering Manager (DRM PRIME) frames.
+    Drm = 8,
+    /// OpenCL device context.
+    OpenCl = 9,
+    /// Android MediaCodec.
+    MediaCodec = 10,
+    /// Vulkan Video.
+    Vulkan = 11,
+    /// Direct3D 12 video acceleration.
+    D3d12 = 12,
+    /// AMD Advanced Media Framework.
+    Amf = 13,
+    /// OpenHarmony media codecs.
+    OhCodec = 14,
 }
 
 impl HardwareBackend {
-    pub fn platform(self) -> i32 {
-        match self {
-            Self::Auto if cfg!(target_os = "linux") => 1,
-            Self::Auto if cfg!(windows) => 2,
-            Self::Vaapi if cfg!(target_os = "linux") => 1,
-            Self::D3d12 if cfg!(windows) => 2,
-            _ => 0,
+    /// All device types known to FFmpeg 9. Use [crate::DecodeCapabilities::backends] for a particular stream.
+    pub const ALL: [Self; 14] = [
+        Self::Vdpau,
+        Self::Cuda,
+        Self::Vaapi,
+        Self::Dxva2,
+        Self::Qsv,
+        Self::VideoToolbox,
+        Self::D3d11va,
+        Self::Drm,
+        Self::OpenCl,
+        Self::MediaCodec,
+        Self::Vulkan,
+        Self::D3d12,
+        Self::Amf,
+        Self::OhCodec,
+    ];
+}
+
+impl std::str::FromStr for HardwareBackend {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, String> {
+        if name.eq_ignore_ascii_case("d3d12va") {
+            return Ok(Self::D3d12);
         }
+        Self::ALL
+            .into_iter()
+            .find(|backend| format!("{backend:?}").eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("unknown FFmpeg hardware backend {name}"))
     }
 }
 
-/// Runtime policy for automatic decode-device selection.
-///
-/// In auto mode the output RGBA textures always live on the GUI renderer's
-/// device. Hardware decoding on that same device is preferred so frames can be
-/// imported without a readback; other GPUs and software are fallbacks. While
-/// playing, delivered frame rate and skipped frames are sampled and the next
-/// fallback is selected when performance stays below the target.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AutoDecodeOptions {
-    /// Absolute floor for the required delivered frame rate.
-    pub min_fps: f32,
-    /// Fraction of the stream frame rate (multiplied by playback speed) that
-    /// must be delivered while playing.
-    pub min_fps_ratio: f32,
-    /// Duration of each performance observation window.
-    pub sample_window: Duration,
-    /// Time after opening or switching before performance is judged.
-    pub warmup: Duration,
-}
-
-impl Default for AutoDecodeOptions {
-    fn default() -> Self {
-        Self {
-            min_fps: 20.0,
-            min_fps_ratio: 0.8,
-            sample_window: Duration::from_secs(2),
-            warmup: Duration::from_secs(2),
-        }
-    }
-}
-
-impl AutoDecodeOptions {
-    /// Required delivered frame rate for a stream at `stream_fps` and `speed`.
-    pub fn target_fps(self, stream_fps: f32, speed: f32) -> f32 {
-        let stream_fps = if stream_fps.is_finite() && stream_fps > 0.0 {
-            stream_fps
-        } else {
-            30.0
-        };
-        let ratio = if self.min_fps_ratio.is_finite() {
-            self.min_fps_ratio.clamp(0.0, 1.0)
-        } else {
-            0.8
-        };
-        let speed = if speed.is_finite() && speed > 0.0 {
-            speed
-        } else {
-            1.0
-        };
-        self.min_fps.max(0.0).max(stream_fps * speed * ratio)
-    }
-}
-
+/// Playback settings shared by manual and automatic decoder selection.
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerOptions {
-    pub hardware: HardwareAcceleration,
-    pub hardware_backend: HardwareBackend,
     /// False disables audio decoding and permits playback without an output device.
     pub audio: bool,
+    /// Initial linear audio gain. 0.0 is silent and 1.0 is unity gain.
     pub volume: f32,
     /// Decode ahead of the playback clock, subject to the frame queue limit.
     pub buffer_ahead: Duration,
+    /// Maximum number of decoded video frames to keep ahead of presentation.
     pub buffered_frames: NonZeroUsize,
-    /// Enables automatic decode-device selection and runtime fallback.
-    pub auto_decode: Option<AutoDecodeOptions>,
 }
 
 impl Default for PlayerOptions {
     fn default() -> Self {
         Self {
-            hardware: HardwareAcceleration::Preferred,
-            hardware_backend: HardwareBackend::Auto,
             audio: true,
             volume: 1.0,
             buffer_ahead: Duration::from_millis(150),
             buffered_frames: NonZeroUsize::new(8).unwrap(),
-            auto_decode: None,
         }
-    }
-}
-
-impl PlayerOptions {
-    /// Enable automatic decode-device selection with the given policy.
-    pub fn with_auto_decode(mut self, options: AutoDecodeOptions) -> Self {
-        self.auto_decode = Some(options);
-        self
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecodePath {
-    VulkanZeroCopy,
-    VaapiZeroCopy,
-    D3d12ZeroCopy,
-    VaapiReadback,
-    D3d12Readback,
-    SoftwareUpload,
-}
-
-impl DecodePath {
-    /// Whether decoded pixels stay on the GPU through RGBA conversion.
-    pub fn is_zero_copy(self) -> bool {
-        matches!(
-            self,
-            Self::VulkanZeroCopy | Self::VaapiZeroCopy | Self::D3d12ZeroCopy
-        )
-    }
-
-    /// Whether decoding happened in hardware (with or without a readback).
-    pub fn is_hardware(self) -> bool {
-        !matches!(self, Self::SoftwareUpload)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn auto_decode_target_scales_with_stream_and_speed() {
-        let policy = AutoDecodeOptions {
-            min_fps: 15.0,
-            min_fps_ratio: 0.8,
-            ..Default::default()
-        };
-        assert_eq!(policy.target_fps(24.0, 1.0), 19.2);
-        assert_eq!(policy.target_fps(60.0, 1.0), 48.0);
-        assert_eq!(policy.target_fps(30.0, 2.0), 48.0);
-        assert_eq!(policy.target_fps(0.0, 1.0), 24.0);
-        assert_eq!(
-            AutoDecodeOptions {
-                min_fps: 50.0,
-                ..policy
-            }
-            .target_fps(24.0, 1.0),
-            50.0
-        );
     }
 }

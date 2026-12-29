@@ -1,23 +1,29 @@
 //! Custom egui controls using the shared player state and actions.
 //!
 //! ```sh
-//! cargo run --features egui-runner --example custom_controls_egui -- video.mp4
+//! cargo run --features "egui runner" --example custom_controls_egui -- video.mp4
 //! ```
 
+use anyhow::{Result, anyhow};
+use clap::Parser;
+use std::path::PathBuf;
 use video_player::egui::{
-    Controls, InitialState, PlaybackStatusKind, PlayerRequest, Strings, format_time,
+    Controls, InitialState, PlaybackStatusKind, PlayerRequest, format_time,
     runner::{self, RunnerOptions},
 };
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = std::env::args()
-        .nth(1)
-        .ok_or("usage: custom_controls_egui <source>")?;
+#[derive(Parser)]
+struct Cli {
+    /// Local media path or FFmpeg URL.
+    source: PathBuf,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
     let mut options = RunnerOptions {
         title: "video-player — custom egui controls".into(),
         controls: Controls::hidden(),
         initial: InitialState::playing(),
-        strings: Strings::chinese(),
         ..Default::default()
     };
     options.custom_ui = Some(Box::new(|ui, video, renderer| {
@@ -84,7 +90,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         video.show(ui, size, renderer)?;
         Ok(())
     }));
-    let summary = runner::run(PlayerRequest::new(source), options)?;
+    let summary =
+        runner::run(PlayerRequest::new(cli.source), options).map_err(|error| anyhow!("{error}"))?;
     println!("presented {} frames", summary.frames);
     Ok(())
 }

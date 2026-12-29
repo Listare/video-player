@@ -1,36 +1,148 @@
 //! Adapter and decoder selection shared by the versioned wgpu crates.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use video_player_core::{
-    DecodeMethod, DecodePath, Error, HardwareAcceleration, HardwareBackend, HookError,
-    InputOptions, PlayerOptions,
+    DecodeMethod, Error, HardwareBackend, HookError, InputOptions, PlayerOptions,
 };
 
-use crate::{MediaInput, Player, wgpu};
+use crate::{MediaInput, Player};
+
+/// Runtime policy for automatic decode-device selection.
+///
+/// In auto mode the output RGBA textures always live on the GUI renderer's
+/// device. Hardware decoding on that same device is preferred so frames can be
+/// imported without a readback; other GPUs and software are fallbacks. While
+/// playing, delivered frame rate and skipped frames are sampled and the next
+/// fallback is selected when performance stays below the target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoDecodeOptions {
+    /// Absolute floor for the required delivered frame rate.
+    pub min_fps: f32,
+    /// Fraction of the stream frame rate (multiplied by playback speed) that
+    /// must be delivered while playing.
+    pub min_fps_ratio: f32,
+    /// Duration of each performance observation window.
+    pub sample_window: Duration,
+    /// Time after opening or switching before performance is judged.
+    pub warmup: Duration,
+}
+
+impl Default for AutoDecodeOptions {
+    fn default() -> Self {
+        Self {
+            min_fps: 20.0,
+            min_fps_ratio: 0.8,
+            sample_window: Duration::from_secs(2),
+            warmup: Duration::from_secs(2),
+        }
+    }
+}
+
+impl AutoDecodeOptions {
+    /// Required delivered frame rate for a stream at `stream_fps` and `speed`.
+    pub fn target_fps(self, stream_fps: f32, speed: f32) -> f32 {
+        let stream_fps = if stream_fps.is_finite() && stream_fps > 0.0 {
+            stream_fps
+        } else {
+            30.0
+        };
+        let ratio = if self.min_fps_ratio.is_finite() {
+            self.min_fps_ratio.clamp(0.0, 1.0)
+        } else {
+            0.8
+        };
+        let speed = if speed.is_finite() && speed > 0.0 {
+            speed
+        } else {
+            1.0
+        };
+        self.min_fps.max(0.0).max(stream_fps * speed * ratio)
+    }
+}
+
+/// Filters used exclusively by automatic selection. Enabled paths are tried
+/// in order of zero-copy, readback, then software, subject to selection hooks.
+/// For a single attempt use [MediaInput::prepare] or [Player::open_on_device].
+#[derive(Debug, Copy, Clone)]
+pub struct SelectionOptions {
+    /// Limit hardware attempts to one backend. None allows all available backends.
+    pub backend: Option<HardwareBackend>,
+    /// Allow direct import of hardware frames into the renderer.
+    pub zero_copy: bool,
+    /// Allow hardware frames to pass through system memory before upload.
+    pub readback: bool,
+    /// Allow CPU decoding when hardware candidates are unavailable or excluded.
+    pub software: bool,
+    /// Monitor playback and switch to another eligible device if delivery slows.
+    /// None limits fallback to startup.
+    pub runtime: Option<AutoDecodeOptions>,
+}
+
+impl Default for SelectionOptions {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            zero_copy: true,
+            readback: true,
+            software: true,
+            runtime: None,
+        }
+    }
+}
+
+impl SelectionOptions {
+    /// Whether the automatic selector may try this concrete method.
+    pub fn allows(self, method: DecodeMethod) -> bool {
+        let Some(backend) = method.backend() else {
+            return self.software;
+        };
+        self.backend.is_none_or(|b| b == backend)
+            && if method.is_zero_copy() {
+                self.zero_copy
+            } else {
+                self.readback
+            }
+    }
+}
 
 /// A media source and the FFmpeg/decoder options used to open it.
 #[derive(Clone, Debug)]
 pub struct PlayerRequest {
+    /// Local file path or FFmpeg URL.
     pub source: PathBuf,
+    /// Options passed to FFmpeg when opening the input.
     pub media: InputOptions,
+    /// Audio and buffering settings for the new player.
     pub options: PlayerOptions,
+    /// Candidate filters and optional runtime monitoring policy.
+    pub selection: SelectionOptions,
 }
 
 impl PlayerRequest {
+    /// Use the given source with default input, playback and selection settings.
     pub fn new(source: impl Into<PathBuf>) -> Self {
         Self {
             source: source.into(),
             media: InputOptions::default(),
             options: PlayerOptions::default(),
+            selection: SelectionOptions::default(),
         }
     }
 
+    /// Set FFmpeg input options, such as HTTP headers and timeouts.
     pub fn media(mut self, media: InputOptions) -> Self {
         self.media = media;
         self
     }
 
+    /// Replace the candidate filters and runtime fallback policy.
+    pub fn selection(mut self, selection: SelectionOptions) -> Self {
+        self.selection = selection;
+        self
+    }
+
+    /// Set audio and buffering preferences independently of decoder selection.
     pub fn options(mut self, options: PlayerOptions) -> Self {
         self.options = options;
         self
@@ -39,16 +151,22 @@ impl PlayerRequest {
 
 /// Why a source is being resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SourceReason {
+pub enum SourceResolveReason {
+    /// Resolve the first source for a new player.
     Initial,
+    /// Retry after an error or an explicit retry action.
     Retry,
+    /// Obtain a replacement source for an existing session.
     Reconnect,
 }
 
 /// Result of polling a [`SourceProvider`].
 pub enum SourceState {
+    /// Resolution is still in progress. The UI will poll again.
     Pending,
+    /// Open the supplied request.
     Ready(PlayerRequest),
+    /// Report the failure to the player UI.
     Failed(HookError),
 }
 
@@ -56,7 +174,8 @@ pub enum SourceState {
 /// implementation may perform network work on its own worker or runtime and
 /// return `Pending` until a fresh [`PlayerRequest`] is ready.
 pub trait SourceProvider {
-    fn resolve(&mut self, reason: SourceReason) -> SourceState;
+    /// Start or poll resolution without blocking the UI thread.
+    fn resolve(&mut self, reason: SourceResolveReason) -> SourceState;
 
     /// Called when a newer source replaces a pending resolution so the
     /// provider can drop stale work/results.
@@ -64,7 +183,7 @@ pub trait SourceProvider {
 }
 
 impl<T: SourceProvider + ?Sized> SourceProvider for Box<T> {
-    fn resolve(&mut self, reason: SourceReason) -> SourceState {
+    fn resolve(&mut self, reason: SourceResolveReason) -> SourceState {
         (**self).resolve(reason)
     }
 
@@ -75,8 +194,11 @@ impl<T: SourceProvider + ?Sized> SourceProvider for Box<T> {
 
 /// Information about one decoder/adapter candidate during selection.
 pub struct DecoderCandidate<'a> {
+    /// Adapter on which the video will be presented.
     pub adapter: &'a wgpu::Adapter,
+    /// Decode backend and transfer mode under consideration.
     pub method: DecodeMethod,
+    /// Snapshot of the presentation adapter identity and capabilities.
     pub info: wgpu::AdapterInfo,
 }
 
@@ -93,8 +215,10 @@ pub trait SelectionHooks {
         0
     }
 
+    /// Observe a failed attempt before selection continues.
     fn on_attempt_failed(&mut self, _candidate: &DecoderCandidate<'_>, _error: &Error) {}
 
+    /// Observe the first candidate that produced a usable video frame.
     fn on_selected(&mut self, _candidate: &DecoderCandidate<'_>, _opened: &OpenedPlayer) {}
 }
 
@@ -109,136 +233,130 @@ pub struct OpenedPlayer {
     player: Player,
     adapter: wgpu::Adapter,
     method: DecodeMethod,
-    decode_path: DecodePath,
+    decode_path: DecodeMethod,
 }
 
 impl OpenedPlayer {
+    /// Borrow the initialized player.
     pub fn player(&self) -> &Player {
         &self.player
     }
 
+    /// Mutate the player while retaining its selection metadata.
     pub fn player_mut(&mut self) -> &mut Player {
         &mut self.player
     }
 
+    /// Take the player and discard the selection metadata.
     pub fn into_player(self) -> Player {
         self.player
     }
 
+    /// Adapter that owns the presentation device.
     pub fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
     }
 
+    /// Decoder method selected at startup.
     pub fn method(&self) -> DecodeMethod {
         self.method
     }
 
-    pub fn decode_path(&self) -> DecodePath {
+    /// Path observed on the first rendered frame, before any runtime switches.
+    pub fn decode_path(&self) -> DecodeMethod {
         self.decode_path
     }
 }
 
-/// The wgpu backends compatible with a playback configuration.
-pub fn backends(options: PlayerOptions) -> wgpu::Backends {
-    match (cfg!(windows), options.hardware_backend) {
-        (true, HardwareBackend::D3d12) => wgpu::Backends::DX12,
-        (true, HardwareBackend::Auto) => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
-        _ => wgpu::Backends::VULKAN,
+impl SelectionOptions {
+    /// The wgpu backends compatible with this playback configuration.
+    pub fn backends(self) -> wgpu::Backends {
+        match (cfg!(windows), self.backend.filter(|_| self.zero_copy)) {
+            (true, Some(HardwareBackend::D3d12)) => wgpu::Backends::DX12,
+            (true, None) => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+            _ => wgpu::Backends::VULKAN,
+        }
     }
-}
 
-/// Request the wgpu device on which the GUI renderer will draw, adding the
-/// optional planar-video import capabilities needed for zero-copy decoding on
-/// the same GPU when available. Falls back to the plain descriptor otherwise.
-pub async fn request_render_device(
-    adapter: &wgpu::Adapter,
-    descriptor: &wgpu::DeviceDescriptor<'_>,
-    options: PlayerOptions,
-) -> Result<(wgpu::Device, wgpu::Queue), Error> {
-    #[cfg(target_os = "linux")]
-    if options.hardware != HardwareAcceleration::Disabled
-        && let Ok(device) = crate::vulkan::request_vaapi(adapter, descriptor)
-    {
-        return Ok(device);
-    }
-    #[cfg(windows)]
-    if options.hardware != HardwareAcceleration::Disabled
-        && adapter.get_info().backend == wgpu::Backend::Dx12
-    {
-        let mut descriptor = descriptor.clone();
-        descriptor.required_features |= crate::video::planar_features(adapter);
-        if let Ok(device) = adapter.request_device(&descriptor).await {
+    /// Request the wgpu device on which the GUI renderer will draw, adding the
+    /// optional planar-video import capabilities needed for zero-copy decoding on
+    /// the same GPU when available. Falls back to the plain descriptor otherwise.
+    pub async fn request_render_device(
+        self,
+        adapter: &wgpu::Adapter,
+        descriptor: &wgpu::DeviceDescriptor<'_>,
+    ) -> Result<(wgpu::Device, wgpu::Queue), Error> {
+        #[cfg(target_os = "linux")]
+        if self.zero_copy
+            && let Ok(device) = crate::vulkan::request_vaapi(adapter, descriptor)
+        {
             return Ok(device);
         }
-    }
-    adapter
-        .request_device(descriptor)
-        .await
-        .map_err(|error| Error::Graphics(error.to_string()))
-}
-
-/// Enumerate and order adapters that can present to `surface` for the given
-/// playback policy.
-pub async fn surface_adapters(
-    instance: &wgpu::Instance,
-    surface: &wgpu::Surface<'_>,
-    options: PlayerOptions,
-) -> Result<Vec<wgpu::Adapter>, Error> {
-    let backends = backends(options);
-    if options.hardware_backend == HardwareBackend::Auto
-        && options.hardware != HardwareAcceleration::Disabled
-    {
-        let mut adapters = crate::enumerate_adapters(instance, backends).await;
-        adapters.retain(|adapter| adapter.is_surface_supported(surface));
-        adapters.sort_by_key(|adapter| match adapter.get_info().device_type {
-            wgpu::DeviceType::DiscreteGpu => 0,
-            wgpu::DeviceType::IntegratedGpu => 1,
-            wgpu::DeviceType::VirtualGpu => 2,
-            wgpu::DeviceType::Other => 3,
-            wgpu::DeviceType::Cpu => 4,
-        });
-        if adapters.is_empty() {
-            return Err(Error::Graphics(
-                "no GPU adapter can present to this window".into(),
-            ));
+        #[cfg(windows)]
+        if self.zero_copy && adapter.get_info().backend == wgpu::Backend::Dx12 {
+            let mut descriptor = descriptor.clone();
+            descriptor.required_features |= crate::video::planar_features(adapter);
+            if let Ok(device) = adapter.request_device(&descriptor).await {
+                return Ok(device);
+            }
         }
-        Ok(adapters)
-    } else {
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: if cfg!(target_os = "linux")
-                    && options.hardware_backend == HardwareBackend::Vaapi
-                {
-                    wgpu::PowerPreference::LowPower
-                } else {
-                    wgpu::PowerPreference::HighPerformance
-                },
-                compatible_surface: Some(surface),
-                ..Default::default()
-            })
+        adapter
+            .request_device(descriptor)
             .await
-            .map_err(|error| Error::Graphics(error.to_string()))?;
-        Ok(vec![adapter])
+            .map_err(|error| Error::Graphics(error.to_string()))
     }
-}
 
-fn method_matches(method: DecodeMethod, options: PlayerOptions) -> bool {
-    let candidate = method.apply(options);
-    if candidate.hardware == HardwareAcceleration::Disabled {
-        return matches!(
-            options.hardware,
-            HardwareAcceleration::Disabled | HardwareAcceleration::Preferred
-        );
-    }
-    if options.hardware_backend != HardwareBackend::Auto
-        && options.hardware_backend != candidate.hardware_backend
-    {
-        return false;
-    }
-    match options.hardware {
-        HardwareAcceleration::Disabled => false,
-        HardwareAcceleration::Required => candidate.hardware == HardwareAcceleration::Required,
-        HardwareAcceleration::Preferred | HardwareAcceleration::RequireHardware => true,
+    /// Enumerate and order adapters that can present to `surface` for this
+    /// playback policy.
+    pub async fn surface_adapters(
+        self,
+        instance: &wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+    ) -> Result<Vec<wgpu::Adapter>, Error> {
+        let backends = self.backends();
+        if self.backend.is_none() && (self.zero_copy || self.readback) {
+            let mut adapters = {
+                #[cfg(wgpu_27)]
+                {
+                    instance.enumerate_adapters(backends)
+                }
+                #[cfg(wgpu_30)]
+                {
+                    instance.enumerate_adapters(backends).await
+                }
+            };
+            adapters.retain(|adapter| adapter.is_surface_supported(surface));
+            adapters.sort_by_key(|adapter| match adapter.get_info().device_type {
+                wgpu::DeviceType::DiscreteGpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::VirtualGpu => 2,
+                wgpu::DeviceType::Other => 3,
+                wgpu::DeviceType::Cpu => 4,
+            });
+            if adapters.is_empty() {
+                return Err(Error::Graphics(
+                    "no GPU adapter can present to this window".into(),
+                ));
+            }
+            Ok(adapters)
+        } else {
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: if cfg!(target_os = "linux")
+                        && self.backend == Some(HardwareBackend::Vaapi)
+                        && (self.zero_copy || self.readback)
+                    {
+                        wgpu::PowerPreference::LowPower
+                    } else {
+                        wgpu::PowerPreference::HighPerformance
+                    },
+                    compatible_surface: Some(surface),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| Error::Graphics(error.to_string()))?;
+            Ok(vec![adapter])
+        }
     }
 }
 
@@ -261,7 +379,7 @@ pub fn preferred_display_adapter(adapters: &[wgpu::Adapter]) -> Option<&wgpu::Ad
 
 #[cfg(target_os = "linux")]
 fn adapter_has_connected_display(adapter: &wgpu::Adapter) -> bool {
-    use video_player_core::ash::{self, vk};
+    use ash::{self, vk};
     use wgpu::hal::vulkan::Api;
 
     let Some(raw) = (unsafe { adapter.as_hal::<Api>() }) else {
@@ -303,105 +421,134 @@ fn adapter_has_connected_display(adapter: &wgpu::Adapter) -> bool {
     })
 }
 
-/// Try each matching adapter and decoder method, preferring zero-copy paths,
-/// until a first frame can be prepared.
-pub async fn select_player(
-    input: MediaInput,
-    adapters: &[wgpu::Adapter],
-    descriptor: &wgpu::DeviceDescriptor<'_>,
-    options: PlayerOptions,
-) -> Result<OpenedPlayer, Error> {
-    let mut hooks = DefaultSelectionHooks;
-    select_player_with_hooks(input, adapters, descriptor, options, &mut hooks).await
-}
-
-/// Like [`select_player`], with application hooks for filtering, ranking and
-/// observing decoder candidates.
-pub async fn select_player_with_hooks(
-    mut input: MediaInput,
-    adapters: &[wgpu::Adapter],
-    descriptor: &wgpu::DeviceDescriptor<'_>,
-    options: PlayerOptions,
-    hooks: &mut dyn SelectionHooks,
-) -> Result<OpenedPlayer, Error> {
-    let mut candidates: Vec<_> = adapters
-        .iter()
-        .flat_map(|adapter| {
-            input
-                .decode_methods(adapter)
-                .into_iter()
-                .filter(|&method| method_matches(method, options))
-                .filter_map(|method| {
-                    let candidate = DecoderCandidate {
-                        adapter,
-                        method,
-                        info: adapter.get_info(),
-                    };
-                    hooks.filter(&candidate).then_some(candidate)
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    candidates.sort_by_key(|candidate| {
-        (
-            hooks.rank(candidate),
-            default_rank(candidate.method, options),
-        )
-    });
-
-    let mut last_error = Error::Hardware("no decoder matches the requested options");
-    for candidate in candidates {
-        #[cfg(feature = "tracing")]
-        let name = candidate.info.name.clone();
-        #[cfg(feature = "tracing")]
-        tracing::info!(adapter = %name, ?candidate.method, "Trying decoder");
-        // Initialization, playback and queue submissions run on the render thread.
-        match unsafe { input.prepare(candidate.method, candidate.adapter, descriptor, options) }
+impl SelectionOptions {
+    /// Try each matching adapter and decoder method, preferring zero-copy paths,
+    /// until a first frame can be prepared.
+    pub async fn select_player(
+        self,
+        input: MediaInput,
+        adapters: &[wgpu::Adapter],
+        descriptor: &wgpu::DeviceDescriptor<'_>,
+        options: PlayerOptions,
+    ) -> Result<OpenedPlayer, Error> {
+        let mut hooks = DefaultSelectionHooks;
+        self.select_player_with_hooks(input, adapters, descriptor, options, &mut hooks)
             .await
-        {
-            Ok(prepared) => {
-                let decode_path = prepared.first_frame().path;
-                #[cfg(feature = "tracing")]
-                tracing::info!(
-                    adapter = %name,
-                    ?candidate.method,
-                    path = ?decode_path,
-                    "Selected decoder"
-                );
-                let opened = OpenedPlayer {
-                    player: prepared.into_player(),
-                    adapter: candidate.adapter.clone(),
-                    method: candidate.method,
-                    decode_path,
-                };
-                hooks.on_selected(&candidate, &opened);
-                return Ok(opened);
-            }
-            Err(failed) => {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(
-                    adapter = %name,
-                    ?candidate.method,
-                    error = %failed.error,
-                    "Decoder attempt failed"
-                );
-                hooks.on_attempt_failed(&candidate, &failed.error);
-                last_error = failed.error;
-                input = failed.input;
+    }
+
+    /// Like [`select_player`](Self::select_player), with application hooks for
+    /// filtering, ranking and observing decoder candidates.
+    pub async fn select_player_with_hooks(
+        self,
+        mut input: MediaInput,
+        adapters: &[wgpu::Adapter],
+        descriptor: &wgpu::DeviceDescriptor<'_>,
+        options: PlayerOptions,
+        hooks: &mut dyn SelectionHooks,
+    ) -> Result<OpenedPlayer, Error> {
+        if self.runtime.is_some() {
+            let adapter = preferred_display_adapter(adapters)
+                .ok_or(Error::Hardware("no display adapter available"))?;
+            let (device, queue) = self.request_render_device(adapter, descriptor).await?;
+            let prepared = self.prepare_on_target(
+                input,
+                &device,
+                &queue,
+                adapters,
+                options,
+                Some((adapter, hooks)),
+            )?;
+            let method = prepared.first_frame().path;
+            let opened = OpenedPlayer {
+                player: prepared.into_player(),
+                adapter: adapter.clone(),
+                method,
+                decode_path: method,
+            };
+            hooks.on_selected(
+                &DecoderCandidate {
+                    adapter,
+                    info: adapter.get_info(),
+                    method,
+                },
+                &opened,
+            );
+            return Ok(opened);
+        }
+        let mut candidates: Vec<_> = adapters
+            .iter()
+            .flat_map(|adapter| {
+                input
+                    .decode_methods(adapter)
+                    .into_iter()
+                    .filter(|&method| self.allows(method))
+                    .filter_map(|method| {
+                        let candidate = DecoderCandidate {
+                            adapter,
+                            method,
+                            info: adapter.get_info(),
+                        };
+                        hooks.filter(&candidate).then_some(candidate)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        candidates.sort_by_key(|candidate| (hooks.rank(candidate), default_rank(candidate.method)));
+
+        let mut last_error = Error::Hardware("no decoder matches the requested options");
+        for candidate in candidates {
+            #[cfg(feature = "tracing")]
+            let name = candidate.info.name.clone();
+            #[cfg(feature = "tracing")]
+            tracing::info!(adapter = %name, ?candidate.method, "Trying decoder");
+            // Initialization, playback and queue submissions run on the render thread.
+            match unsafe { input.prepare(candidate.method, candidate.adapter, descriptor, options) }
+                .await
+            {
+                Ok(prepared) => {
+                    let decode_path = prepared.first_frame().path;
+                    #[cfg(feature = "tracing")]
+                    tracing::info!(
+                        adapter = %name,
+                        ?candidate.method,
+                        path = ?decode_path,
+                        "Selected decoder"
+                    );
+                    let opened = OpenedPlayer {
+                        player: prepared.into_player(),
+                        adapter: candidate.adapter.clone(),
+                        method: candidate.method,
+                        decode_path,
+                    };
+                    hooks.on_selected(&candidate, &opened);
+                    return Ok(opened);
+                }
+                Err(failed) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        adapter = %name,
+                        ?candidate.method,
+                        error = %failed.error,
+                        "Decoder attempt failed"
+                    );
+                    hooks.on_attempt_failed(&candidate, &failed.error);
+                    last_error = failed.error;
+                    input = failed.input;
+                }
             }
         }
+        Err(last_error)
     }
-    Err(last_error)
 }
 
-fn default_rank(method: DecodeMethod, options: PlayerOptions) -> u8 {
+pub(crate) fn default_rank(method: DecodeMethod) -> u8 {
     match method {
-        DecodeMethod::VulkanVideo => 0,
-        method => match method.apply(options).hardware {
-            HardwareAcceleration::Required => 1,
-            HardwareAcceleration::Disabled => 3,
-            _ => 2,
-        },
+        DecodeMethod::ZeroCopy(HardwareBackend::Vulkan) => 0,
+        DecodeMethod::ZeroCopy(HardwareBackend::Vaapi | HardwareBackend::D3d12) => 1,
+        DecodeMethod::ZeroCopy(_) => 2,
+        DecodeMethod::Readback(HardwareBackend::Vaapi | HardwareBackend::D3d12) => 3,
+        DecodeMethod::Readback(_) => 4,
+        DecodeMethod::Software => 5,
     }
 }
 
@@ -410,66 +557,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decoder_policy_filters_software_and_restricted_backends() {
-        let preferred = PlayerOptions::default();
-        assert!(method_matches(DecodeMethod::Software, preferred));
-        assert!(method_matches(DecodeMethod::VulkanVideo, preferred));
-
-        let software_only = PlayerOptions {
-            hardware: HardwareAcceleration::Disabled,
-            ..preferred
+    fn auto_decode_target_scales_with_stream_and_speed() {
+        let policy = AutoDecodeOptions {
+            min_fps: 15.0,
+            min_fps_ratio: 0.8,
+            ..Default::default()
         };
-        assert!(method_matches(DecodeMethod::Software, software_only));
-        assert!(!method_matches(DecodeMethod::VulkanVideo, software_only));
-
-        let required = PlayerOptions {
-            hardware: HardwareAcceleration::Required,
-            ..preferred
-        };
-        assert!(!method_matches(DecodeMethod::Software, required));
-        assert!(method_matches(
-            DecodeMethod::Vaapi {
-                allow_readback: false
-            },
-            required
-        ));
-
-        let vaapi_only = PlayerOptions {
-            hardware_backend: HardwareBackend::Vaapi,
-            ..preferred
-        };
-        assert!(method_matches(
-            DecodeMethod::Vaapi {
-                allow_readback: true
-            },
-            vaapi_only
-        ));
-        assert!(!method_matches(DecodeMethod::VulkanVideo, vaapi_only));
+        assert_eq!(policy.target_fps(24.0, 1.0), 19.2);
+        assert_eq!(policy.target_fps(60.0, 1.0), 48.0);
+        assert_eq!(policy.target_fps(30.0, 2.0), 48.0);
+        assert_eq!(policy.target_fps(0.0, 1.0), 24.0);
+        assert_eq!(
+            AutoDecodeOptions {
+                min_fps: 50.0,
+                ..policy
+            }
+            .target_fps(24.0, 1.0),
+            50.0
+        );
     }
 
     #[test]
-    fn default_rank_prefers_zero_copy_and_software_falls_back() {
-        let preferred = PlayerOptions::default();
-        assert_eq!(default_rank(DecodeMethod::VulkanVideo, preferred), 0);
-        assert_eq!(
-            default_rank(
-                DecodeMethod::Vaapi {
-                    allow_readback: false
-                },
-                preferred
-            ),
-            1
-        );
-        assert_eq!(
-            default_rank(
-                DecodeMethod::Vaapi {
-                    allow_readback: true
-                },
-                preferred
-            ),
-            2
-        );
-        assert_eq!(default_rank(DecodeMethod::Software, preferred), 3);
+    fn selection_filters_are_independent() {
+        for mask in 0..8 {
+            let selection = SelectionOptions {
+                zero_copy: mask & 1 != 0,
+                readback: mask & 2 != 0,
+                software: mask & 4 != 0,
+                backend: Some(HardwareBackend::Vaapi),
+                runtime: None,
+            };
+            assert_eq!(selection.allows(DecodeMethod::Software), selection.software);
+            for backend in HardwareBackend::ALL {
+                let direct = DecodeMethod::ZeroCopy(backend);
+                let read = DecodeMethod::Readback(backend);
+                let allowed = backend == HardwareBackend::Vaapi;
+                assert_eq!(selection.allows(direct), allowed && selection.zero_copy);
+                assert_eq!(selection.allows(read), allowed && selection.readback);
+                assert!(SelectionOptions::default().allows(direct));
+                assert!(SelectionOptions::default().allows(read));
+                assert!(default_rank(direct) < default_rank(read));
+                assert!(default_rank(read) < default_rank(DecodeMethod::Software));
+            }
+        }
     }
 
     #[test]

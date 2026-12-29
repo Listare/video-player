@@ -13,8 +13,11 @@ use crate::{
 
 /// A decoded FFmpeg event returned by [`Decoder::next`].
 pub enum FrameEvent {
+    /// The demuxer and both decoders have drained.
     EndOfStream,
+    /// A video frame is ready for [Decoder::output] until the next decode operation.
     Video(crate::FrameInfo),
+    /// Audio is ready for [Decoder::audio]. The timestamp is in microseconds or `i64::MIN` if unknown.
     Audio(i64),
 }
 
@@ -45,6 +48,25 @@ pub(crate) fn ffmpeg(result: i32) -> Result<i32, Error> {
         code: result,
         message,
     })
+}
+
+/// Output for a decoded video frame. Native consumers can import any FFmpeg
+/// hardware surface directly, including formats unknown to the wgpu renderer.
+pub enum VideoTarget<'a> {
+    /// The callback borrows a const AVFrame for the duration of the call.
+    /// Consumers submitting asynchronous work must retain their own reference.
+    Native(&'a mut dyn FnMut(*const c_void) -> Result<(), Error>),
+    /// CPU pixels, using av_hwframe_transfer_data for hardware frames.
+    Rgba {
+        /// Destination for packed RGBA8 rows, at least `stride * height` bytes.
+        pixels: &'a mut [u8],
+        /// Distance in bytes between rows, at least four times the width.
+        stride: i32,
+        /// Visible frame width in pixels after cropping.
+        width: i32,
+        /// Visible frame height in pixels after cropping.
+        height: i32,
+    },
 }
 
 /// An open FFmpeg demuxer and decoder context.
@@ -107,58 +129,53 @@ impl Decoder {
         }
     }
 
+    /// Media duration when known, relative to the start of playback.
     pub fn duration(&self) -> Option<Duration> {
         let micros = unsafe { ffi::vp_duration(self.pointer()) };
         u64::try_from(micros).ok().map(Duration::from_micros)
     }
 
+    #[doc(hidden)]
     pub fn input_counters(&self) -> InputCounters {
         let mut counters = InputCounters::default();
         unsafe { ffi::vp_input_counters(self.pointer(), &mut counters) };
         counters
     }
 
+    /// Whether [Self::start] opened an audio decoder for this input.
     pub fn has_audio(&self) -> bool {
         unsafe { ffi::vp_has_audio(self.pointer()) != 0 }
     }
 
-    /// Start decoding with the selected hardware configuration.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start(
-        &mut self,
-        audio: bool,
-        strict: bool,
-        vulkan: Option<&crate::VulkanConfig>,
-        platform: i32,
-        vaapi_device: Option<&CStr>,
-        d3d12_device: usize,
-    ) -> Result<(), Error> {
+    /// Use the supplied device, or software decoding for None. FFmpeg retains a reference.
+    pub fn start(&mut self, audio: bool, device: Option<&DecodeDevice>) -> Result<(), Error> {
         ffmpeg(unsafe {
             ffi::vp_start(
                 self.pointer(),
                 audio.into(),
-                strict.into(),
-                vulkan.map_or(ptr::null(), ptr::from_ref),
-                platform,
-                vaapi_device.map_or(ptr::null(), |name| name.as_ptr()),
-                d3d12_device,
+                device.map_or(ptr::null_mut(), |d| d.raw),
+                device.is_some_and(|d| d.shared_vulkan).into(),
             )
         })?;
         Ok(())
     }
 
+    /// Release codec state while keeping the demuxer open for another start.
     pub fn reset(&mut self) {
         unsafe { ffi::vp_reset(self.pointer()) };
     }
 
+    #[doc(hidden)]
     pub fn begin_first_frame(&mut self) {
         unsafe { ffi::vp_begin_first_frame(self.pointer()) };
     }
 
+    #[doc(hidden)]
     pub fn commit_first_frame(&mut self) {
         unsafe { ffi::vp_commit_first_frame(self.pointer()) };
     }
 
+    /// Seek to a keyframe at or before the requested media time and flush codec buffers.
     pub fn seek(&mut self, position: Duration) -> Result<(), Error> {
         let micros = i64::try_from(position.as_micros())
             .map_err(|_| Error::Configuration("seek position exceeds timestamp range"))?;
@@ -167,6 +184,7 @@ impl Decoder {
     }
 
     #[allow(clippy::should_implement_trait)]
+    /// Decode the next event after [Self::start]. Consume the current frame before advancing.
     pub fn next(&mut self) -> Result<FrameEvent, Error> {
         let mut info = crate::FrameInfo::default();
         Ok(
@@ -180,6 +198,7 @@ impl Decoder {
     }
 
     /// The Vulkan decode image for the current frame, if hardware Vulkan decoding is active.
+    #[doc(hidden)]
     pub fn vulkan_frame(&mut self) -> Result<Option<crate::VulkanFrame>, Error> {
         let mut frame = crate::VulkanFrame::default();
         Ok(
@@ -192,10 +211,11 @@ impl Decoder {
     }
 
     /// Retain the current AVFrame as a raw handle until [`Decoder::free_frame`].
+    #[doc(hidden)]
     pub fn retain_frame(&mut self) -> Result<usize, Error> {
         let retained = unsafe { ffi::vp_retain_frame(self.pointer()) } as usize;
         if retained == 0 {
-            Err(Error::Hardware("could not retain the decoded Vulkan frame"))
+            Err(Error::Hardware("could not retain the decoded frame"))
         } else {
             Ok(retained)
         }
@@ -207,22 +227,25 @@ impl Decoder {
     ///
     /// `frame` must be a live handle returned by [`Decoder::retain_frame`] that
     /// has not been freed yet.
+    #[doc(hidden)]
     pub unsafe fn free_frame(frame: usize) {
         unsafe { ffi::vp_free_frame(frame as *mut c_void) };
     }
 
+    #[doc(hidden)]
     pub fn vulkan_release(&mut self, value: u64) {
         unsafe { ffi::vp_vulkan_release(self.pointer(), value) };
     }
 
     #[cfg(target_os = "linux")]
-    pub fn vaapi_export(&mut self) -> Option<crate::VaapiExport> {
+    #[doc(hidden)]
+    pub fn dma_buf_export(&mut self) -> Option<crate::DmaBufExport> {
         let mut frame = crate::DmaBufFrame::default();
-        let mapped = unsafe { ffi::vp_vaapi_export(self.pointer(), &mut frame) };
+        let mapped = unsafe { ffi::vp_dma_buf_export(self.pointer(), &mut frame) };
         if mapped.is_null() {
             None
         } else {
-            Some(crate::VaapiExport {
+            Some(crate::DmaBufExport {
                 frame,
                 mapping: mapped as usize,
             })
@@ -230,19 +253,48 @@ impl Decoder {
     }
 
     #[cfg(windows)]
+    #[doc(hidden)]
     pub fn d3d12_frame(&mut self, device: usize) -> Option<crate::D3d12Frame> {
         let mut frame = crate::D3d12Frame::default();
         let same_device = unsafe { ffi::vp_d3d12_frame(self.pointer(), device, &mut frame) };
         (same_device != 0).then_some(frame)
     }
 
-    pub fn rgba(
+    /// Write the current video event to a target without selecting a device.
+    pub fn output(&mut self, target: VideoTarget<'_>) -> Result<(), Error> {
+        match target {
+            VideoTarget::Native(import) => {
+                let frame = unsafe { ffi::vp_native_frame(self.pointer()) };
+                if frame.is_null() {
+                    return Err(Error::InvalidFrame);
+                }
+                import(frame)
+            }
+            VideoTarget::Rgba {
+                pixels,
+                stride,
+                width,
+                height,
+            } => self.rgba(pixels, stride, width, height).map(|_| ()),
+        }
+    }
+
+    fn rgba(
         &mut self,
         destination: &mut [u8],
         stride: i32,
         width: i32,
         height: i32,
     ) -> Result<i32, Error> {
+        if width <= 0
+            || height <= 0
+            || stride / 4 < width
+            || (stride as usize)
+                .checked_mul(height as usize)
+                .is_none_or(|size| size > destination.len())
+        {
+            return Err(Error::InvalidFrame);
+        }
         ffmpeg(unsafe {
             ffi::vp_rgba(
                 self.pointer(),
@@ -254,9 +306,15 @@ impl Decoder {
         })
     }
 
-    /// Query how many interleaved stereo samples can be written, or pass a slice
-    /// to receive them.
+    /// Convert the current audio event to interleaved 48 kHz stereo samples.
+    /// Pass zero capacity to query an upper bound in stereo frames. Each frame
+    /// needs two floats in `output`. Set `flush` at end of stream to drain the resampler.
     pub fn audio(&mut self, output: &mut [f32], capacity: i32, flush: bool) -> Result<i32, Error> {
+        if capacity < 0 || capacity as usize > output.len() / 2 {
+            return Err(Error::Configuration(
+                "audio capacity exceeds the stereo output buffer",
+            ));
+        }
         let pointer = if capacity == 0 {
             ptr::null_mut()
         } else {
@@ -272,30 +330,155 @@ impl Drop for Decoder {
     }
 }
 
-/// Whether a hardware backend is available on this platform.
-pub fn platform_available(platform: i32, device: Option<&CStr>) -> bool {
-    #[cfg(any(target_os = "linux", windows))]
-    {
-        unsafe {
-            ffi::vp_platform_available(platform, device.map_or(ptr::null(), |d| d.as_ptr())) != 0
-        }
+/// Owned reference to an FFmpeg AVHWDeviceContext.
+pub struct DecodeDevice {
+    raw: *mut c_void,
+    shared_vulkan: bool,
+}
+
+impl DecodeDevice {
+    /// The type of the underlying FFmpeg hardware context.
+    pub fn backend(&self) -> Option<crate::HardwareBackend> {
+        let kind = unsafe { ffi::vp_device_type(self.raw) };
+        crate::HardwareBackend::ALL
+            .into_iter()
+            .find(|&backend| backend as i32 == kind)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = (platform, device);
-        false
+
+    /// Retain an application-provided FFmpeg device for any backend.
+    ///
+    /// # Safety
+    /// Pass a live AVBufferRef to an initialized AVHWDeviceContext from the
+    /// same FFmpeg library. Keep any externally owned resources alive and
+    /// synchronized until the decoder and all retained frames are released.
+    pub unsafe fn from_ffmpeg(device: NonNull<c_void>) -> Result<Self, Error> {
+        let raw = unsafe { ffi::vp_device_ref(device.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::Hardware("could not retain FFmpeg device"));
+        }
+        Ok(Self {
+            raw,
+            shared_vulkan: false,
+        })
+    }
+
+    /// Open one FFmpeg device. Pass a backend-specific device name or None for its default.
+    pub fn open(backend: crate::HardwareBackend, name: Option<&CStr>) -> Result<Self, Error> {
+        Self::create(backend, name, None, 0)
+    }
+
+    /// # Safety
+    /// Keep the Vulkan objects and extension pointers alive and serialize queue access
+    /// until all decoders and retained frames using this device are dropped.
+    #[doc(hidden)]
+    pub unsafe fn vulkan(config: &crate::VulkanConfig) -> Result<Self, Error> {
+        Self::create(crate::HardwareBackend::Vulkan, None, Some(config), 0)
+    }
+
+    #[cfg(windows)]
+    /// # Safety
+    /// The handle must point to a live ID3D12Device.
+    #[doc(hidden)]
+    pub unsafe fn d3d12(handle: usize) -> Result<Self, Error> {
+        Self::create(crate::HardwareBackend::D3d12, None, None, handle)
+    }
+
+    fn create(
+        backend: crate::HardwareBackend,
+        name: Option<&CStr>,
+        vk: Option<&crate::VulkanConfig>,
+        dx: usize,
+    ) -> Result<Self, Error> {
+        let mut raw = ptr::null_mut();
+        ffmpeg(unsafe {
+            ffi::vp_device_create(
+                &mut raw,
+                backend as i32,
+                name.map_or(ptr::null(), CStr::as_ptr),
+                vk.map_or(ptr::null(), ptr::from_ref),
+                dx,
+            )
+        })?;
+        Ok(Self {
+            raw,
+            shared_vulkan: vk.is_some(),
+        })
+    }
+}
+
+impl Drop for DecodeDevice {
+    fn drop(&mut self) {
+        unsafe { ffi::vp_device_free(&mut self.raw) }
     }
 }
 
 #[cfg(target_os = "linux")]
-pub struct VaapiExport {
+/// Retains a DMA-BUF mapping until the renderer releases it.
+pub struct DmaBufExport {
+    /// Plane layout and file descriptor borrowed from the mapping.
     pub frame: crate::DmaBufFrame,
     mapping: usize,
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for VaapiExport {
+impl Drop for DmaBufExport {
     fn drop(&mut self) {
         unsafe { ffi::vp_free_frame(self.mapping as *mut c_void) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_frame_replays_into_native_and_rgba_targets() {
+        let path = std::env::temp_dir().join(format!("video-player-{}.y4m", std::process::id()));
+        let mut data = b"YUV4MPEG2 W32 H16 F25:1 Ip A1:1 C420jpeg\nFRAME\n".to_vec();
+        data.extend([235; 32 * 16]);
+        data.extend([128; 32 * 8]);
+        std::fs::write(&path, data).unwrap();
+        let input = crate::MediaInput::open(&path).unwrap();
+        assert!(input.capabilities().software);
+        let (mut decoder, _, _) = input.into_parts();
+        assert!(matches!(
+            decoder.audio(&mut [0.0; 1], 1, true),
+            Err(Error::Configuration(_))
+        ));
+        assert!(matches!(
+            decoder.audio(&mut [], -1, true),
+            Err(Error::Configuration(_))
+        ));
+        for attempt in 0..2 {
+            decoder.start(false, None).unwrap();
+            decoder.begin_first_frame();
+            assert!(matches!(decoder.next().unwrap(), FrameEvent::Video(_)));
+            decoder
+                .output(VideoTarget::Native(&mut |frame| {
+                    assert!(!frame.is_null());
+                    Ok(())
+                }))
+                .unwrap();
+            let mut pixels = [0; 128 * 16 + 64];
+            fn target(pixels: &mut [u8]) -> VideoTarget<'_> {
+                VideoTarget::Rgba {
+                    pixels,
+                    stride: 128,
+                    width: 32,
+                    height: 16,
+                }
+            }
+            assert!(decoder.output(target(&mut [0; 16])).is_err());
+            decoder.output(target(&mut pixels)).unwrap();
+            assert!(pixels[..4].iter().all(|&v| v >= 250));
+            if attempt == 0 {
+                decoder.reset();
+            } else {
+                decoder.commit_first_frame();
+                assert!(matches!(decoder.next().unwrap(), FrameEvent::EndOfStream));
+            }
+        }
+        drop(decoder);
+        std::fs::remove_file(path).unwrap();
     }
 }

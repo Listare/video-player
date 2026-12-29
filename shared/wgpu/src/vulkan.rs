@@ -3,10 +3,10 @@ use std::{ffi::CStr, sync::Arc};
 use ash::vk::{self, Handle};
 use wgpu::hal::{self, vulkan::Api};
 
-use video_player_core::{Error, VulkanConfig, VulkanFrame};
+use video_player_core::Error;
+use video_player_core::backend::{VulkanConfig, VulkanFrame};
 
-use crate::compat;
-
+/// A wgpu device with Vulkan Video queues configured for shared decode images.
 pub struct VulkanDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -29,7 +29,7 @@ pub(crate) struct DecodeConfig {
 }
 
 impl DecodeConfig {
-    pub fn native(&self) -> VulkanConfig {
+    pub(crate) fn native(&self) -> VulkanConfig {
         VulkanConfig {
             instance: self.instance,
             physical: self.physical,
@@ -49,10 +49,12 @@ impl DecodeConfig {
 }
 
 impl VulkanDevice {
+    /// Graphics device shared by the decoder and renderer.
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
+    /// Graphics queue whose submissions must be serialized with decoding.
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
@@ -247,16 +249,31 @@ impl VulkanDevice {
             video_codecs: (video_properties[video].video_codec_operations & codec_flags).as_raw(),
         });
         let hal_device = unsafe {
-            compat::open_device_from_raw(
-                &raw,
-                native_device,
-                &extensions,
-                descriptor.required_features,
-                &descriptor.required_limits,
-                &descriptor.memory_hints,
-                graphics as u32,
-                0,
-            )
+            #[cfg(wgpu_27)]
+            {
+                raw.device_from_raw(
+                    native_device,
+                    None,
+                    &extensions,
+                    descriptor.required_features,
+                    &descriptor.memory_hints,
+                    graphics as u32,
+                    0,
+                )
+            }
+            #[cfg(wgpu_30)]
+            {
+                raw.device_from_raw(
+                    native_device,
+                    None,
+                    &extensions,
+                    descriptor.required_features,
+                    &descriptor.required_limits,
+                    &descriptor.memory_hints,
+                    graphics as u32,
+                    0,
+                )
+            }
         }
         .map_err(|err| Error::Graphics(err.to_string()))?;
         drop(raw);
@@ -472,16 +489,31 @@ pub(crate) fn request_vaapi(
     );
     let native_device = unsafe { instance.create_device(physical, &create, None) }?;
     let hal_device = unsafe {
-        compat::open_device_from_raw(
-            &raw,
-            native_device,
-            &extensions,
-            descriptor.required_features,
-            &descriptor.required_limits,
-            &descriptor.memory_hints,
-            family,
-            0,
-        )
+        #[cfg(wgpu_27)]
+        {
+            raw.device_from_raw(
+                native_device,
+                None,
+                &extensions,
+                descriptor.required_features,
+                &descriptor.memory_hints,
+                family,
+                0,
+            )
+        }
+        #[cfg(wgpu_30)]
+        {
+            raw.device_from_raw(
+                native_device,
+                None,
+                &extensions,
+                descriptor.required_features,
+                &descriptor.required_limits,
+                &descriptor.memory_hints,
+                family,
+                0,
+            )
+        }
     }
     .map_err(|error| Error::Graphics(error.to_string()))?;
     drop(raw);

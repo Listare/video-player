@@ -1,0 +1,336 @@
+//! Translate selection policy into concrete decode and presentation devices.
+use super::*;
+use crate::selection::{DecoderCandidate, SelectionHooks, SelectionOptions, default_rank};
+use video_player_core::DecodeDevice;
+
+#[derive(Clone)]
+pub(super) struct DecodeBackend {
+    pub method: DecodeMethod,
+    pub node: Option<std::ffi::CString>,
+    pub decode_config: Option<Arc<vulkan::DecodeConfig>>,
+    pub device_key: String,
+    pub label: String,
+}
+
+impl DecodeBackend {
+    pub fn explicit(method: DecodeMethod) -> Self {
+        Self {
+            method,
+            node: None,
+            decode_config: None,
+            device_key: format!("{:?}", method.backend()),
+            label: format!("{method:?}"),
+        }
+    }
+
+    pub fn new(
+        method: DecodeMethod,
+        _device: &wgpu::Device,
+        config: Option<Arc<vulkan::DecodeConfig>>,
+    ) -> Self {
+        let mut candidate = Self::explicit(method);
+        candidate.decode_config = config;
+        #[cfg(target_os = "linux")]
+        if method.backend() == Some(HardwareBackend::Vaapi)
+            && let Some(node) = crate::vaapi::render_node(_device)
+        {
+            candidate.set_node(node);
+        }
+        candidate
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_node(&mut self, node: std::ffi::CString) {
+        self.device_key = node.to_string_lossy().into_owned();
+        self.label = format!("{:?} {}", self.method, self.device_key);
+        self.node = Some(node);
+    }
+
+    pub fn open(&self, _device: &wgpu::Device) -> Result<Option<DecodeDevice>, Error> {
+        let device = match self.method {
+            DecodeMethod::Software => return Ok(None),
+            DecodeMethod::ZeroCopy(HardwareBackend::Vulkan) => {
+                let config = self
+                    .decode_config
+                    .as_ref()
+                    .ok_or(Error::Hardware("missing shared Vulkan device"))?;
+                // Player retains the config and drops the decoder before the renderer.
+                unsafe { DecodeDevice::vulkan(&config.native())? }
+            }
+            #[cfg(windows)]
+            DecodeMethod::ZeroCopy(HardwareBackend::D3d12) => {
+                let handle = crate::d3d12::native_device(_device);
+                if handle == 0 {
+                    return Err(Error::Hardware("missing D3D12 device"));
+                }
+                unsafe { DecodeDevice::d3d12(handle)? }
+            }
+            DecodeMethod::ZeroCopy(b) | DecodeMethod::Readback(b) => {
+                DecodeDevice::open(b, self.node.as_deref())?
+            }
+        };
+        Ok(Some(device))
+    }
+}
+
+pub(super) fn methods(
+    caps: DecodeCapabilities,
+    import: impl Fn(HardwareBackend) -> bool,
+) -> Vec<DecodeMethod> {
+    let mut methods = Vec::new();
+    for backend in caps.backends() {
+        if import(backend) {
+            methods.push(DecodeMethod::ZeroCopy(backend));
+        }
+        methods.push(DecodeMethod::Readback(backend));
+    }
+    if caps.software {
+        methods.push(DecodeMethod::Software);
+    }
+    methods.sort_by_key(|&method| default_rank(method));
+    methods
+}
+
+pub(super) fn can_import(adapter: &wgpu::Adapter, backend: HardwareBackend, codec: &str) -> bool {
+    match backend {
+        HardwareBackend::Vulkan => vulkan::supports_codec(adapter, codec),
+        #[cfg(windows)]
+        HardwareBackend::D3d12 => {
+            adapter.get_info().backend == wgpu::Backend::Dx12
+                && !video::planar_features(adapter).is_empty()
+        }
+        #[cfg(target_os = "linux")]
+        _ => vulkan::supports_vaapi(adapter),
+        #[cfg(not(target_os = "linux"))]
+        _ => false,
+    }
+}
+
+impl SelectionOptions {
+    /// Select a decoder for an existing renderer. With runtime monitoring enabled,
+    /// also discover other adapters for readback and later performance fallback.
+    pub fn select_on_device(
+        self,
+        input: MediaInput,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        options: PlayerOptions,
+    ) -> Result<Player, Error> {
+        let adapters = if self.runtime.is_some() && self.readback {
+            enumerate_adapters_sync(self)
+        } else {
+            Vec::new()
+        };
+        self.prepare_on_target(input, device, queue, &adapters, options, None)
+            .map(PreparedPlayer::into_player)
+    }
+
+    pub(crate) fn prepare_on_target(
+        self,
+        mut input: MediaInput,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        adapters: &[wgpu::Adapter],
+        options: PlayerOptions,
+        mut observer: Option<(&wgpu::Adapter, &mut dyn SelectionHooks)>,
+    ) -> Result<PreparedPlayer, Error> {
+        let mut candidates = candidates(input.capabilities(), device, adapters, self);
+        fn describe(adapter: &wgpu::Adapter, method: DecodeMethod) -> DecoderCandidate<'_> {
+            DecoderCandidate {
+                adapter,
+                method,
+                info: adapter.get_info(),
+            }
+        }
+        if let Some((adapter, hooks)) = &mut observer {
+            candidates.retain(|b| hooks.filter(&describe(adapter, b.method)));
+            candidates.sort_by_key(|b| hooks.rank(&describe(adapter, b.method)));
+        }
+        let mut last_error = Error::Hardware("no decoder matches the selection");
+        for (index, backend) in candidates.iter().enumerate() {
+            let auto = self
+                .runtime
+                .map(|policy| AutoDecodeState::new(policy, candidates.clone(), index));
+            match input.prepare_backend_on_device(device, queue, backend.clone(), options, auto) {
+                Ok(prepared) => return Ok(prepared),
+                Err(failed) => {
+                    if let Some((adapter, hooks)) = &mut observer {
+                        hooks.on_attempt_failed(&describe(adapter, backend.method), &failed.error);
+                    }
+                    last_error = failed.error;
+                    input = failed.input;
+                }
+            }
+        }
+        Err(last_error)
+    }
+}
+
+fn candidates(
+    caps: DecodeCapabilities,
+    device: &wgpu::Device,
+    _adapters: &[wgpu::Adapter],
+    selection: SelectionOptions,
+) -> Vec<DecodeBackend> {
+    let mut result = Vec::new();
+    // Shared Vulkan Video images require a VulkanDevice, which a plain
+    // renderer device cannot supply.
+    for method in methods(caps, |backend| {
+        #[cfg(target_os = "linux")]
+        {
+            !matches!(backend, HardwareBackend::Vulkan | HardwareBackend::D3d12)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            cfg!(windows) && backend == HardwareBackend::D3d12
+        }
+    })
+    .into_iter()
+    .filter(|&method| selection.allows(method))
+    {
+        result.push(DecodeBackend::new(method, device, None));
+        #[cfg(target_os = "linux")]
+        if method == DecodeMethod::Readback(HardwareBackend::Vaapi) {
+            for node in _adapters
+                .iter()
+                .filter_map(crate::vaapi::adapter_render_node)
+            {
+                if result
+                    .iter()
+                    .any(|c| c.method == method && c.node.as_ref() == Some(&node))
+                {
+                    continue;
+                }
+                let mut other = DecodeBackend::new(method, device, None);
+                other.set_node(node);
+                result.push(other);
+            }
+        }
+    }
+    result
+}
+
+pub(super) async fn request(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+    method: DecodeMethod,
+    codec: &str,
+) -> Result<(wgpu::Device, wgpu::Queue, Option<Arc<vulkan::DecodeConfig>>), Error> {
+    if method == DecodeMethod::ZeroCopy(HardwareBackend::Vulkan) {
+        let gpu = VulkanDevice::request_for_stream(adapter, descriptor, Some(codec))?;
+        return Ok((
+            gpu.device().clone(),
+            gpu.queue().clone(),
+            Some(gpu.decode.clone()),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if method.is_zero_copy() {
+        let (device, queue) = vulkan::request_vaapi(adapter, descriptor)?;
+        return Ok((device, queue, None));
+    }
+    #[cfg(windows)]
+    let descriptor = &{
+        let mut desc = descriptor.clone();
+        if method.is_zero_copy() {
+            desc.required_features |= video::planar_features(adapter);
+        }
+        desc
+    };
+    let (device, queue) = adapter
+        .request_device(descriptor)
+        .await
+        .map_err(|e| Error::Graphics(e.to_string()))?;
+    Ok((device, queue, None))
+}
+
+pub(super) fn enumerate_adapters_sync(options: SelectionOptions) -> Vec<wgpu::Adapter> {
+    let backends = options.backends();
+    #[cfg(wgpu_30)]
+    let instance = {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = backends;
+        wgpu::Instance::new(descriptor)
+    };
+    #[cfg(wgpu_27)]
+    let instance = {
+        let descriptor = wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        };
+        wgpu::Instance::new(&descriptor)
+    };
+    #[cfg(wgpu_27)]
+    {
+        instance.enumerate_adapters(backends)
+    }
+    #[cfg(wgpu_30)]
+    {
+        pollster::block_on(instance.enumerate_adapters(backends))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a wgpu adapter and VIDEO_PLAYER_TEST_FILE"]
+    fn headless_first_frame() {
+        let path = std::env::var("VIDEO_PLAYER_TEST_FILE").unwrap();
+        let options = PlayerOptions {
+            audio: false,
+            ..Default::default()
+        };
+        let adapters = enumerate_adapters_sync(SelectionOptions::default());
+        assert!(!adapters.is_empty());
+        let input = MediaInput::open(&path).unwrap();
+        eprintln!(
+            "FFmpeg backends {:?}",
+            input.capabilities().backends().collect::<Vec<_>>()
+        );
+        let opened = pollster::block_on(SelectionOptions::default().select_player(
+            input,
+            &adapters,
+            &Default::default(),
+            options,
+        ))
+        .unwrap();
+        eprintln!("selected {:?}", opened.decode_path());
+        assert_eq!(opened.method(), opened.decode_path());
+        let player = opened.player();
+        // An explicit request must fail instead of silently trying software.
+        assert!(
+            Player::open_on_device(
+                &path,
+                player.device(),
+                player.queue(),
+                DecodeMethod::ZeroCopy(HardwareBackend::Vulkan),
+                options
+            )
+            .is_err()
+        );
+        let selection = SelectionOptions {
+            zero_copy: false,
+            readback: false,
+            runtime: Some(AutoDecodeOptions::default()),
+            ..Default::default()
+        };
+        let selected = selection
+            .select_on_device(
+                MediaInput::open(&path).unwrap(),
+                player.device(),
+                player.queue(),
+                options,
+            )
+            .unwrap();
+        assert_eq!(selected.backend.method, DecodeMethod::Software);
+        let mut software =
+            Player::open_software(path, player.device(), player.queue(), options).unwrap();
+        assert!(!software.is_auto_decode());
+        assert_eq!(
+            software.update().unwrap().unwrap().path,
+            DecodeMethod::Software
+        );
+    }
+}

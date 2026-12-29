@@ -2,113 +2,144 @@
 
 use std::{fmt, time::Duration};
 
-use crate::HookError;
+use video_player_core::{HookError, PlaybackStatus};
 
 /// Selects one of the built-in palettes. Controls use the fixed dark overlay
 /// palette in both themes, matching the look of the reference application.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlayerTheme {
     #[default]
+    /// Use dark surfaces and light text.
     Dark,
+    /// Use light surfaces and dark text.
     Light,
 }
 
 /// An opaque RGB color stored as bytes so both GUI backends can convert it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb {
+    /// Red channel, 0–255.
     pub r: u8,
+    /// Green channel, 0–255.
     pub g: u8,
+    /// Blue channel, 0–255.
     pub b: u8,
 }
 
-pub const fn rgb(hex: u32) -> Rgb {
-    Rgb {
-        r: ((hex >> 16) & 0xff) as u8,
-        g: ((hex >> 8) & 0xff) as u8,
-        b: (hex & 0xff) as u8,
+impl Rgb {
+    /// Unpack the low 24 bits of a `0xRRGGBB` color.
+    pub const fn from_hex(hex: u32) -> Self {
+        Self {
+            r: ((hex >> 16) & 0xff) as u8,
+            g: ((hex >> 8) & 0xff) as u8,
+            b: (hex & 0xff) as u8,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Theme colors for player surfaces, text and interactive elements.
 pub struct Palette {
+    /// Background behind the main content.
     pub base: Rgb,
+    /// Background of panels and grouped controls.
     pub surface: Rgb,
+    /// Background of elevated elements such as menus.
     pub raised: Rgb,
+    /// Borders and separators.
     pub line: Rgb,
+    /// Background behind the video, including unused space around it.
     pub video: Rgb,
+    /// Primary foreground color.
     pub text: Rgb,
+    /// Secondary labels and less prominent text.
     pub dim: Rgb,
+    /// Primary interactive controls and highlights.
     pub accent: Rgb,
+    /// Accent color while the pointer hovers over a control.
     pub accent_hover: Rgb,
+    /// Foreground for content drawn on the accent color.
     pub on_accent: Rgb,
+    /// Highlight for live indicators.
     pub live: Rgb,
+    /// Warm highlight for emphasized details.
     pub gold: Rgb,
+    /// Background of the selected item.
     pub selected: Rgb,
 }
 
 const DARK: Palette = Palette {
-    base: rgb(0x171819),
-    surface: rgb(0x202122),
-    raised: rgb(0x303234),
-    line: rgb(0x383a3c),
-    video: rgb(0x080909),
-    text: rgb(0xf1f1ef),
-    dim: rgb(0xb1b3b5),
-    accent: rgb(0xb5cced),
-    accent_hover: rgb(0xf1f1ef),
-    on_accent: rgb(0x080909),
-    live: rgb(0xf78b8e),
-    gold: rgb(0xe6ba82),
-    selected: rgb(0x2a323f),
+    base: Rgb::from_hex(0x171819),
+    surface: Rgb::from_hex(0x202122),
+    raised: Rgb::from_hex(0x303234),
+    line: Rgb::from_hex(0x383a3c),
+    video: Rgb::from_hex(0x080909),
+    text: Rgb::from_hex(0xf1f1ef),
+    dim: Rgb::from_hex(0xb1b3b5),
+    accent: Rgb::from_hex(0xb5cced),
+    accent_hover: Rgb::from_hex(0xf1f1ef),
+    on_accent: Rgb::from_hex(0x080909),
+    live: Rgb::from_hex(0xf78b8e),
+    gold: Rgb::from_hex(0xe6ba82),
+    selected: Rgb::from_hex(0x2a323f),
 };
 
 const LIGHT: Palette = Palette {
-    base: rgb(0xedeff2),
-    surface: rgb(0xffffff),
-    raised: rgb(0xe8eaee),
-    line: rgb(0xd3d7dd),
-    video: rgb(0xedeff2),
-    text: rgb(0x1c1e21),
-    dim: rgb(0x666c75),
-    accent: rgb(0x3d6fa8),
-    accent_hover: rgb(0x2f5c8f),
-    on_accent: rgb(0xffffff),
-    live: rgb(0xd94a4e),
-    gold: rgb(0x9a6a1f),
-    selected: rgb(0xe4edf9),
+    base: Rgb::from_hex(0xedeff2),
+    surface: Rgb::from_hex(0xffffff),
+    raised: Rgb::from_hex(0xe8eaee),
+    line: Rgb::from_hex(0xd3d7dd),
+    video: Rgb::from_hex(0xedeff2),
+    text: Rgb::from_hex(0x1c1e21),
+    dim: Rgb::from_hex(0x666c75),
+    accent: Rgb::from_hex(0x3d6fa8),
+    accent_hover: Rgb::from_hex(0x2f5c8f),
+    on_accent: Rgb::from_hex(0xffffff),
+    live: Rgb::from_hex(0xd94a4e),
+    gold: Rgb::from_hex(0x9a6a1f),
+    selected: Rgb::from_hex(0xe4edf9),
 };
 
-pub fn palette(theme: PlayerTheme) -> &'static Palette {
-    match theme {
-        PlayerTheme::Dark => &DARK,
-        PlayerTheme::Light => &LIGHT,
+impl PlayerTheme {
+    /// Look up the built-in palette for this theme.
+    pub fn palette(self) -> &'static Palette {
+        match self {
+            Self::Dark => &DARK,
+            Self::Light => &LIGHT,
+        }
     }
 }
 
-pub const OVERLAY_BG: Rgb = rgb(0x141516);
-pub const OVERLAY_BAR: Rgb = rgb(0x0a0d0f);
-pub const OVERLAY_TEXT: Rgb = rgb(0xf1f1ef);
-pub const OVERLAY_DIM: Rgb = rgb(0x8a8d92);
-pub const OVERLAY_LINE: Rgb = rgb(0x383a3c);
-pub const OVERLAY_HOVER: Rgb = rgb(0x3a3d42);
+const OVERLAY_BG: Rgb = Rgb::from_hex(0x141516);
+const OVERLAY_BAR: Rgb = Rgb::from_hex(0x0a0d0f);
+const OVERLAY_TEXT: Rgb = Rgb::from_hex(0xf1f1ef);
+const OVERLAY_DIM: Rgb = Rgb::from_hex(0x8a8d92);
+const OVERLAY_LINE: Rgb = Rgb::from_hex(0x383a3c);
+const OVERLAY_HOVER: Rgb = Rgb::from_hex(0x3a3d42);
 /// Opacity of the bottom control bar background, in the 0-255 range.
-pub const OVERLAY_BAR_ALPHA: u8 = 158;
+const OVERLAY_BAR_ALPHA: u8 = 158;
 
 /// Overlay control colors. The control bar uses a fixed dark overlay by
 /// default to match the reference application; applications may override it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlayColors {
+    /// Background of floating panels.
     pub bg: Rgb,
+    /// Background of the control bar before applying opacity.
     pub bar: Rgb,
+    /// Primary control labels and icons.
     pub text: Rgb,
+    /// Secondary text and inactive indicators.
     pub dim: Rgb,
+    /// Outlines and separators between controls.
     pub line: Rgb,
+    /// Background of a hovered control.
     pub hover: Rgb,
     /// Opacity of the control bar background, in the 0-255 range.
     pub bar_alpha: u8,
 }
 
-pub const OVERLAY: OverlayColors = OverlayColors {
+const OVERLAY: OverlayColors = OverlayColors {
     bg: OVERLAY_BG,
     bar: OVERLAY_BAR,
     text: OVERLAY_TEXT,
@@ -124,103 +155,13 @@ impl Default for OverlayColors {
     }
 }
 
-/// Localizable UI text. Both GUI backends expose the same fields.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Strings {
-    pub play: String,
-    pub pause: String,
-    pub replay: String,
-    pub restart: String,
-    pub mute: String,
-    pub unmute: String,
-    pub fullscreen: String,
-    pub exit_fullscreen: String,
-    pub picture_in_picture: String,
-    pub stats: String,
-    pub retry: String,
-    pub volume: String,
-    pub speed: String,
-    pub opening: String,
-    pub refreshing_source: String,
-    pub error_title: String,
-    pub buffering: String,
-    pub status_paused: String,
-    pub status_buffering: String,
-    pub status_playing: String,
-    pub status_seeking: String,
-    pub status_finished: String,
-    pub status_failed: String,
-}
-
-impl Strings {
-    pub fn english() -> Self {
-        Self {
-            play: "Play".into(),
-            pause: "Pause".into(),
-            replay: "Replay".into(),
-            restart: "Restart".into(),
-            mute: "Mute".into(),
-            unmute: "Unmute".into(),
-            fullscreen: "Fullscreen".into(),
-            exit_fullscreen: "Exit fullscreen".into(),
-            picture_in_picture: "Picture in picture".into(),
-            stats: "Playback info".into(),
-            retry: "Retry".into(),
-            volume: "Volume".into(),
-            speed: "Speed".into(),
-            opening: "Opening video…".into(),
-            refreshing_source: "Refreshing video source…".into(),
-            error_title: "Unable to play video".into(),
-            buffering: "Buffering…".into(),
-            status_paused: "Paused".into(),
-            status_buffering: "Buffering".into(),
-            status_playing: "Playing".into(),
-            status_seeking: "Seeking".into(),
-            status_finished: "Ended".into(),
-            status_failed: "Failed".into(),
-        }
-    }
-
-    pub fn chinese() -> Self {
-        Self {
-            play: "播放".into(),
-            pause: "暂停".into(),
-            replay: "重播".into(),
-            restart: "重新播放".into(),
-            mute: "静音".into(),
-            unmute: "取消静音".into(),
-            fullscreen: "全屏".into(),
-            exit_fullscreen: "退出全屏".into(),
-            picture_in_picture: "画中画".into(),
-            stats: "播放信息".into(),
-            retry: "重试".into(),
-            volume: "音量".into(),
-            speed: "倍速".into(),
-            opening: "正在打开视频…".into(),
-            refreshing_source: "正在刷新视频地址…".into(),
-            error_title: "无法播放视频".into(),
-            buffering: "缓冲中…".into(),
-            status_paused: "已暂停".into(),
-            status_buffering: "缓冲中".into(),
-            status_playing: "播放中".into(),
-            status_seeking: "定位中".into(),
-            status_finished: "已结束".into(),
-            status_failed: "播放失败".into(),
-        }
-    }
-}
-
-impl Default for Strings {
-    fn default() -> Self {
-        Self::english()
-    }
-}
-
 /// Where the default control bar is drawn over the video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ControlPosition {
     #[default]
+    /// Align the controls with the lower edge of the video.
     Bottom,
+    /// Align the controls with the upper edge of the video.
     Top,
 }
 
@@ -228,36 +169,53 @@ pub enum ControlPosition {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VolumeStyle {
     #[default]
+    /// Place the slider directly in the control bar.
     Inline,
+    /// Open a separate slider panel from the volume button.
     Popup,
 }
 
 /// Configurable key used by the built-in shortcut map.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum KeyCode {
+    /// Space bar.
     Space,
+    /// Left arrow key.
     ArrowLeft,
+    /// Right arrow key.
     ArrowRight,
+    /// Up arrow key.
     ArrowUp,
+    /// Down arrow key.
     ArrowDown,
+    /// Home key.
     Home,
+    /// Left square bracket key (`[`).
     OpenBracket,
+    /// Right square bracket key (`]`).
     CloseBracket,
+    /// Number-row zero key.
     Digit0,
+    /// A logical character such as `f`.
     Character(char),
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+/// A logical key and the Shift state required to trigger it.
 pub struct KeyChord {
+    /// Key to match against the keyboard event.
     pub key: KeyCode,
+    /// True requires Shift to be held. False requires it to be released.
     pub shift: bool,
 }
 
 impl KeyChord {
+    /// Match a key with Shift released.
     pub const fn new(key: KeyCode) -> Self {
         Self { key, shift: false }
     }
 
+    /// Match a key while Shift is held.
     pub const fn with_shift(key: KeyCode) -> Self {
         Self { key, shift: true }
     }
@@ -266,17 +224,29 @@ impl KeyChord {
 /// Keyboard bindings used when `Controls.shortcuts` is enabled.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Keymap {
+    /// Pause, resume or replay the video.
     pub play_pause: KeyChord,
+    /// Jump back by [SEEK_STEP].
     pub seek_backward: KeyChord,
+    /// Jump ahead by [SEEK_STEP].
     pub seek_forward: KeyChord,
+    /// Jump back by [SEEK_STEP_LARGE].
     pub seek_backward_large: KeyChord,
+    /// Jump ahead by [SEEK_STEP_LARGE].
     pub seek_forward_large: KeyChord,
+    /// Raise the volume by [VOLUME_STEP].
     pub volume_up: KeyChord,
+    /// Lower the volume by [VOLUME_STEP].
     pub volume_down: KeyChord,
+    /// Select the previous playback rate.
     pub speed_down: KeyChord,
+    /// Select the next playback rate.
     pub speed_up: KeyChord,
+    /// Restore normal playback speed.
     pub reset_speed: KeyChord,
+    /// Return to the beginning of the media.
     pub restart: KeyChord,
+    /// Toggle fullscreen, or None to disable the binding.
     pub fullscreen: Option<KeyChord>,
 }
 
@@ -302,12 +272,19 @@ impl Default for Keymap {
 /// High-level action produced by the shared shortcut map.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ShortcutAction {
+    /// Pause or resume the player.
     TogglePlay,
+    /// Move by a signed number of seconds.
     SeekRelative(i64),
+    /// Add a signed delta to the normalized volume.
     AdjustVolume(f32),
+    /// Choose a faster preset when true, a slower one when false.
     SpeedStep(bool),
+    /// Apply a playback rate multiplier.
     SetSpeed(f32),
+    /// Seek to the start of the media.
     Restart,
+    /// Ask the application to change window mode.
     ToggleFullscreen,
 }
 
@@ -364,66 +341,116 @@ impl Keymap {
 /// A UI-independent snapshot of the current playback state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlaybackState {
+    /// Current state of the player.
     pub status: PlaybackStatusKind,
+    /// Elapsed media time.
     pub position: Duration,
+    /// Total media length, if known.
     pub duration: Option<Duration>,
+    /// Rate relative to normal playback.
     pub speed: f32,
+    /// Linear playback volume.
     pub volume: f32,
+    /// Whether the controls have muted the player.
     pub muted: bool,
+    /// Media time covered by the decoded video buffer.
     pub video_buffered: Duration,
+    /// Estimated queued audio duration, if audio is enabled.
     pub audio_buffered: Option<Duration>,
+    /// Whether playback and buffered output have finished.
     pub finished: bool,
+    /// Number of video frames delivered by the underlying player.
     pub delivered_video_frames: u64,
     /// Average delivered-frame rate since the player was opened.
     pub fps: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Playback state reported to controls and application event handlers.
 pub enum PlaybackStatusKind {
+    /// The playback clock is paused.
     Paused,
+    /// Playback is waiting for more decoded data.
     Buffering,
+    /// The playback clock is advancing.
     Playing,
+    /// The player is moving to a new position.
     Seeking,
+    /// The media has ended and buffered playback has drained.
     Finished,
+    /// An error interrupted playback.
     Failed,
+}
+
+impl From<PlaybackStatus> for PlaybackStatusKind {
+    fn from(status: PlaybackStatus) -> PlaybackStatusKind {
+        match status {
+            PlaybackStatus::Paused => PlaybackStatusKind::Paused,
+            PlaybackStatus::Buffering => PlaybackStatusKind::Buffering,
+            PlaybackStatus::Playing => PlaybackStatusKind::Playing,
+            PlaybackStatus::Seeking => PlaybackStatusKind::Seeking,
+            PlaybackStatus::Finished => PlaybackStatusKind::Finished,
+            PlaybackStatus::Failed => PlaybackStatusKind::Failed,
+            _ => PlaybackStatusKind::Paused,
+        }
+    }
 }
 
 /// Shared high-level playback actions that can be dispatched by built-in
 /// controls or application hooks.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum PlayerAction {
+    /// Pause or resume playback.
     TogglePlay,
+    /// Mute or restore audio.
     ToggleMute,
+    /// Return to the beginning of the media.
     Restart,
+    /// Request a switch between fullscreen and windowed mode.
     ToggleFullscreen,
+    /// Ask the host to open or close a picture-in-picture view.
     TogglePictureInPicture,
+    /// Request the statistics display.
     OpenStats,
+    /// Try opening the last source again.
     Retry,
+    /// Ask the source provider for a new request.
     RefreshSource,
+    /// Dispatch an application-defined action ID.
     Custom(u32),
 }
 
 /// Events emitted by a player component for applications and custom UIs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaybackEvent {
+    /// The player entered the supplied state.
     StatusChanged(PlaybackStatusKind),
+    /// Playback reached the end of the media.
     Finished,
+    /// Playback stopped with the supplied diagnostic.
     Failed(HookError),
+    /// A retry was requested for the current input.
     RetryRequested,
+    /// The provider started resolving a new source.
     SourceRefreshStarted,
+    /// The provider could not supply a fresh request.
     SourceRefreshFailed(HookError),
+    /// A replacement source was opened.
     SourceChanged,
 }
 
+/// Default interval for a short keyboard seek.
 pub const SEEK_STEP: Duration = Duration::from_secs(5);
+/// Default interval for a large keyboard seek.
 pub const SEEK_STEP_LARGE: Duration = Duration::from_secs(30);
+/// Change in normalized volume for a single keyboard step.
 pub const VOLUME_STEP: f32 = 0.05;
 
 /// Playback rates offered by the built-in speed picker.
 pub const SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 /// Returns the next or previous preset speed relative to `current`.
-pub fn adjacent_speed(current: f32, faster: bool) -> Option<f32> {
+pub(crate) fn adjacent_speed(current: f32, faster: bool) -> Option<f32> {
     if faster {
         SPEEDS.into_iter().find(|&rate| rate > current + 1e-4)
     } else {
@@ -436,6 +463,7 @@ pub fn adjacent_speed(current: f32, faster: bool) -> Option<f32> {
 pub struct Speed(pub f32);
 
 impl Speed {
+    /// Preset rates in ascending order, wrapped for display in a picker.
     pub const ALL: [Speed; 9] = [
         Speed(0.25),
         Speed(0.5),
@@ -448,6 +476,7 @@ impl Speed {
         Speed(4.0),
     ];
 
+    /// Return the multiplier to pass to the player.
     pub const fn value(self) -> f32 {
         self.0
     }
@@ -476,21 +505,35 @@ pub fn format_time(elapsed: Duration) -> String {
 /// individually; disabling `enabled` removes the whole bar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Controls {
+    /// Show the built-in control bar. Keyboard shortcuts are configured separately.
     pub enabled: bool,
+    /// Show the play and pause button.
     pub play_pause: bool,
+    /// Show the button for returning to the start.
     pub restart: bool,
+    /// Show the scrubber for changing playback position.
     pub seek: bool,
+    /// Show elapsed time and the available media duration.
     pub time: bool,
+    /// Show the mute button and volume slider.
     pub volume: bool,
+    /// Show the playback rate selector.
     pub speed: bool,
+    /// Show the playback status label.
     pub status: bool,
+    /// Listen for keyboard actions defined by [Self::keymap].
     pub shortcuts: bool,
     /// Show the controls only while the pointer is over the video.
     pub auto_hide: bool,
+    /// Show the fullscreen button.
     pub fullscreen: bool,
+    /// Show the picture-in-picture button where supported by the host.
     pub picture_in_picture: bool,
+    /// Show the statistics toggle.
     pub stats: bool,
+    /// Edge of the video used for the control bar.
     pub position: ControlPosition,
+    /// Whether the volume slider is inline or in a popup.
     pub volume_style: VolumeStyle,
     /// Fade controls when supported by the backend.
     pub animate: bool,
@@ -498,6 +541,7 @@ pub struct Controls {
     pub compact_width: f32,
     /// Visual scale applied to the built-in control bar.
     pub scale: f32,
+    /// Keyboard bindings used when shortcuts are enabled.
     pub keymap: Keymap,
 }
 
@@ -537,91 +581,109 @@ impl Controls {
         }
     }
 
+    /// Show or hide the bar without changing shortcut settings.
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
+    /// Set visibility of the play and pause button.
     pub fn with_play_pause(mut self, visible: bool) -> Self {
         self.play_pause = visible;
         self
     }
 
+    /// Set visibility of the restart button.
     pub fn with_restart(mut self, visible: bool) -> Self {
         self.restart = visible;
         self
     }
 
+    /// Set visibility of the seek slider.
     pub fn with_seek(mut self, visible: bool) -> Self {
         self.seek = visible;
         self
     }
 
+    /// Set visibility of the time display.
     pub fn with_time(mut self, visible: bool) -> Self {
         self.time = visible;
         self
     }
 
+    /// Set visibility of the volume controls.
     pub fn with_volume(mut self, visible: bool) -> Self {
         self.volume = visible;
         self
     }
 
+    /// Set visibility of the playback rate selector.
     pub fn with_speed(mut self, visible: bool) -> Self {
         self.speed = visible;
         self
     }
 
+    /// Set visibility of the playback status.
     pub fn with_status(mut self, visible: bool) -> Self {
         self.status = visible;
         self
     }
 
+    /// Enable or disable keyboard shortcuts independently of the bar.
     pub fn with_shortcuts(mut self, enabled: bool) -> Self {
         self.shortcuts = enabled;
         self
     }
 
+    /// Hide controls when the pointer leaves the video.
     pub fn with_auto_hide(mut self, auto_hide: bool) -> Self {
         self.auto_hide = auto_hide;
         self
     }
 
+    /// Set visibility of the fullscreen button.
     pub fn with_fullscreen(mut self, visible: bool) -> Self {
         self.fullscreen = visible;
         self
     }
 
+    /// Set visibility of the statistics toggle.
     pub fn with_stats(mut self, visible: bool) -> Self {
         self.stats = visible;
         self
     }
 
+    /// Set visibility of the picture-in-picture button.
     pub fn with_picture_in_picture(mut self, visible: bool) -> Self {
         self.picture_in_picture = visible;
         self
     }
 
+    /// Place the control bar at the top or bottom of the video.
     pub fn with_position(mut self, position: ControlPosition) -> Self {
         self.position = position;
         self
     }
 
+    /// Choose an inline or popup volume slider.
     pub fn with_volume_style(mut self, style: VolumeStyle) -> Self {
         self.volume_style = style;
         self
     }
 
+    /// Enable control fades on backends that support them.
     pub fn with_animate(mut self, animate: bool) -> Self {
         self.animate = animate;
         self
     }
 
+    /// Set the compact layout threshold in logical pixels, with a minimum of one.
     pub fn with_compact_width(mut self, width: f32) -> Self {
         self.compact_width = width.max(1.0);
         self
     }
 
+    /// Clamp the control scale to 0.5–2.5. Non-finite values reset it to 1.0.
     pub fn with_scale(mut self, scale: f32) -> Self {
         self.scale = if scale.is_finite() {
             scale.clamp(0.5, 2.5)
@@ -631,6 +693,7 @@ impl Controls {
         self
     }
 
+    /// Replace all keyboard bindings without changing whether shortcuts are enabled.
     pub fn with_keymap(mut self, keymap: Keymap) -> Self {
         self.keymap = keymap;
         self
@@ -641,12 +704,15 @@ impl Controls {
 /// own paused state, volume and rate.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InitialState {
+    /// Start playback once the source is open.
     pub playing: bool,
     /// `None` keeps the volume configured on the player.
     pub volume: Option<f32>,
+    /// Silence audio on startup while remembering the selected volume.
     pub muted: bool,
     /// `None` keeps the rate configured on the player.
     pub speed: Option<f32>,
+    /// Optional seek target to apply when the source opens.
     pub position: Option<Duration>,
 }
 
@@ -664,31 +730,37 @@ impl InitialState {
         }
     }
 
+    /// Choose whether playback starts automatically.
     pub fn with_playing(mut self, playing: bool) -> Self {
         self.playing = playing;
         self
     }
 
+    /// Set initial volume in the inclusive range 0.0–1.0.
     pub fn with_volume(mut self, volume: f32) -> Self {
         self.volume = Some(volume);
         self
     }
 
+    /// Choose whether to start muted.
     pub fn with_muted(mut self, muted: bool) -> Self {
         self.muted = muted;
         self
     }
 
+    /// Set the initial playback multiplier in the inclusive range 0.25–4.0.
     pub fn with_speed(mut self, speed: f32) -> Self {
         self.speed = Some(speed);
         self
     }
 
+    /// Set an initial position relative to the beginning of the media.
     pub fn with_position(mut self, position: Duration) -> Self {
         self.position = Some(position);
         self
     }
 
+    /// Reject non-finite or out-of-range volume and speed settings.
     pub fn validate(&self) -> Result<(), &'static str> {
         if let Some(volume) = self.volume
             && (!volume.is_finite() || !(0.0..=1.0).contains(&volume))
@@ -747,9 +819,10 @@ mod tests {
         assert!(!controls.fullscreen);
         assert!(!controls.stats);
         assert_eq!(controls.keymap.play_pause.key, KeyCode::Space);
-        let strings = Strings::chinese();
-        assert_eq!(strings.play, "播放");
-        assert_eq!(Strings::default().play, "Play");
+        let chinese = crate::Localizer::new(Some("zh-CN".parse().unwrap()));
+        assert_eq!(chinese.text("play"), "播放");
+        let english = crate::Localizer::new(Some("en".parse().unwrap()));
+        assert_eq!(english.text("play"), "Play");
         let overlay = OverlayColors::default();
         assert_eq!(overlay.text, OVERLAY_TEXT);
     }

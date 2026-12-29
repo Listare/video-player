@@ -3,28 +3,45 @@ use std::io::ErrorKind;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+/// Errors reported while opening, decoding or presenting media.
 pub enum Error {
     #[error("FFmpeg error {code}: {message}")]
-    Ffmpeg { code: i32, message: String },
+    /// A native FFmpeg failure. Use [Error::ffmpeg_kind] to classify the code.
+    Ffmpeg {
+        /// Negative return value from FFmpeg.
+        code: i32,
+        /// Diagnostic text returned by FFmpeg for this code.
+        message: String,
+    },
     #[error("hardware decoding unavailable: {0}")]
+    /// The requested hardware decoder or transfer path is unavailable.
     Hardware(&'static str),
     #[error("Vulkan: {0}")]
+    /// A Vulkan operation returned an error result.
     Vulkan(#[from] ash::vk::Result),
     #[error("wgpu: {0}")]
+    /// The renderer could not create or use a graphics resource.
     Graphics(String),
     #[error("audio output: {0}")]
+    /// The audio device or playback sink failed.
     Audio(String),
     #[error("invalid configuration: {0}")]
+    /// A playback option or combination of arguments is invalid.
     Configuration(&'static str),
     #[error("source error: {0}")]
+    /// An application hook or source provider reported a failure.
     Source(#[from] HookError),
     #[error("media path: {0}")]
+    /// The local media path could not be accessed.
     Io(#[from] std::io::Error),
     #[error("end of input before the first video frame")]
+    /// The input ended before a video frame was decoded.
     NoVideoFrame,
     #[error("first-frame inspection reached its input packet limit")]
+    /// First-frame probing exhausted the packet replay budget.
     FirstFrameLimit,
     #[error("invalid video frame dimensions or crop")]
+    /// The frame size, crop or output buffer is invalid.
     InvalidFrame,
 }
 
@@ -32,16 +49,27 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HookErrorKind {
+    /// The caller cancelled the request.
     Cancelled,
+    /// Credentials are missing or invalid.
     Unauthorized,
+    /// Access was denied for the current credentials.
     Forbidden,
+    /// The source or authorization has expired.
     Expired,
+    /// The requested media could not be found.
     NotFound,
+    /// The service asked the caller to slow down.
     RateLimited,
+    /// The request failed in transit.
     Network,
+    /// The media could not be decoded.
     Decode,
+    /// The source requires an unsupported feature.
     Unsupported,
+    /// An application-defined error, optionally identified by a numeric code.
     Application,
+    /// A failure outside the standard categories.
     Other,
 }
 
@@ -49,14 +77,18 @@ pub enum HookErrorKind {
 /// should match on `kind` (and optional `code`) instead of parsing `message`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookError {
+    /// Category for programmatic error handling.
     pub kind: HookErrorKind,
+    /// Human-readable diagnostic supplied by the hook.
     pub message: String,
     /// Application/HTTP error code when available.
     pub code: Option<i32>,
+    /// Whether the provider considers a retry worthwhile.
     pub retriable: bool,
 }
 
 impl HookError {
+    /// Create an error using the default retry policy for its category.
     pub fn new(kind: HookErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -66,48 +98,59 @@ impl HookError {
         }
     }
 
+    /// Attach an HTTP status or application-specific code.
     pub fn with_code(mut self, code: i32) -> Self {
         self.code = Some(code);
         self
     }
 
+    /// Override the default retry recommendation.
     pub fn retriable(mut self, retriable: bool) -> Self {
         self.retriable = retriable;
         self
     }
 
+    /// Report that source resolution was cancelled.
     pub fn cancelled() -> Self {
         Self::new(HookErrorKind::Cancelled, "source request cancelled")
     }
 
+    /// Request a fresh source after the previous one expired.
     pub fn expired(message: impl Into<String>) -> Self {
         Self::new(HookErrorKind::Expired, message)
     }
 
+    /// Report missing or invalid credentials.
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(HookErrorKind::Unauthorized, message)
     }
 
+    /// Report that the caller lacks permission.
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(HookErrorKind::Forbidden, message)
     }
 
+    /// Report that the requested media does not exist.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(HookErrorKind::NotFound, message)
     }
 
+    /// Report a rate limit imposed by the provider.
     pub fn rate_limited(message: impl Into<String>) -> Self {
         Self::new(HookErrorKind::RateLimited, message)
     }
 
+    /// Report a connection or transport failure.
     pub fn network(message: impl Into<String>) -> Self {
         Self::new(HookErrorKind::Network, message)
     }
 
+    /// Attach a numeric application error code to a message.
     pub fn application(code: i32, message: impl Into<String>) -> Self {
         Self::new(HookErrorKind::Application, message).with_code(code)
     }
 
+    /// Report an uncategorized hook failure.
     pub fn other(message: impl Into<String>) -> Self {
         Self::new(HookErrorKind::Other, message)
     }
@@ -220,28 +263,51 @@ impl From<Error> for HookError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum FfmpegErrorKind {
+    /// The input contains invalid or corrupt data.
     InvalidData,
+    /// No decoder was found for the stream.
     DecoderNotFound,
+    /// No demuxer was found for the container.
     DemuxerNotFound,
+    /// The URL protocol is unavailable.
     ProtocolNotFound,
+    /// The requested stream was not found.
     StreamNotFound,
+    /// The requested bitstream filter is unavailable.
     BitstreamFilterNotFound,
+    /// The requested encoder is unavailable.
     EncoderNotFound,
+    /// The requested filter is unavailable.
     FilterNotFound,
+    /// The requested muxer is unavailable.
     MuxerNotFound,
+    /// FFmpeg did not recognize an option.
     OptionNotFound,
+    /// The input has been exhausted.
     EndOfFile,
+    /// An interrupt or exit request stopped the operation.
     Cancelled,
+    /// The destination buffer was too small.
     BufferTooSmall,
+    /// The operation is unavailable in this build or context.
     Unsupported,
+    /// The source does not support seeking.
     NotSeekable,
+    /// The operation requires an experimental feature.
     Experimental,
+    /// Input parameters changed during processing.
     InputChanged,
+    /// Output parameters changed during processing.
     OutputChanged,
+    /// FFmpeg detected an internal inconsistency.
     Internal,
+    /// An external library reported an error.
     External,
+    /// An HTTP request failed with the given classification.
     Http(HttpErrorKind),
+    /// A system I/O error mapped to a Rust error kind.
     Io(ErrorKind),
+    /// The native error code has no known classification.
     Unknown,
 }
 
@@ -249,12 +315,19 @@ pub enum FfmpegErrorKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum HttpErrorKind {
+    /// HTTP 400. The server rejected the request syntax.
     BadRequest,
+    /// HTTP 401. Authentication is required or failed.
     Unauthorized,
+    /// HTTP 403. The server denied access.
     Forbidden,
+    /// HTTP 404. No resource exists at the requested URL.
     NotFound,
+    /// HTTP 429. The client exceeded a rate limit.
     TooManyRequests,
+    /// A different HTTP 4xx response.
     OtherClientError,
+    /// An HTTP 5xx response.
     ServerError,
 }
 

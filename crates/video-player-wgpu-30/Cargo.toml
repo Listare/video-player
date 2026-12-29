@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [lib]
+# The workspace API is documented through the video-player facade.
+doc = false
 name = "video_player_wgpu_30"
 path = "src/lib.rs"
 
@@ -12,6 +14,7 @@ default = []
 tracing = ["video-player-core/tracing", "dep:tracing"]
 
 [dependencies]
+pollster.workspace = true
 video-player-core = { path = "../video-player-core" }
 thiserror = "2"
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
@@ -20,3 +23,5 @@ tracing = { version = "0.1", default-features = false, features = ["std"], optio
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
+[package.metadata.docs.rs]
+all-features = true

@@ -8,32 +8,30 @@
 #[path = "support/niri.rs"]
 mod niri;
 
+#[path = "support/decoding.rs"]
+mod decoding;
+
+#[path = "support/media.rs"]
+mod media;
+
+use anyhow::{Context as _, Error, Result, bail};
 use backend::{
-    Error as PlayerError, HardwareAcceleration, HardwareBackend, InputOptions, MediaInput,
-    PlayerOptions, wgpu,
+    AutoDecodeOptions, Error as PlayerError, InputOptions, MediaInput, PlayerOptions,
+    SelectionOptions,
 };
-use clap::{
-    Parser,
-    builder::{PossibleValuesParser, TypedValueParser},
-};
+use clap::Parser;
 use std::{
-    error::Error,
-    future::Future,
     path::{Path, PathBuf},
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
-    thread,
     time::{Duration, Instant},
 };
 use tracing::{info, warn};
 use video_player::egui::{
-    AutoDecodeOptions, Controls, DecoderCandidate, InitialState, PlaybackEvent, PlaybackStatusKind,
-    Player, PlayerAction, PlayerRequest, PlayerTheme, SelectionHooks, Strings, VideoPlayer,
-    format_time,
+    Controls, DecoderCandidate, InitialState, PlaybackEvent, PlayerAction, PlayerRequest,
+    PlayerTheme, SelectionHooks, VideoPlayer, format_time,
 };
 use video_player::wgpu30 as backend;
 use winit::{
@@ -45,34 +43,6 @@ use winit::{
     raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle},
     window::{Window, WindowId, WindowLevel},
 };
-
-fn parse_hw_backend(s: &str) -> Result<HardwareBackend, String> {
-    Ok(match s {
-        "auto" => HardwareBackend::Auto,
-        "vulkan" => HardwareBackend::Vulkan,
-        "vaapi" => HardwareBackend::Vaapi,
-        "d3d12" => HardwareBackend::D3d12,
-        _ => return Err("--hw-backend expects auto, vulkan, vaapi or d3d12".into()),
-    })
-}
-
-fn parse_header(input: &str) -> Result<(String, String), String> {
-    let (name, value) = input
-        .split_once(':')
-        .ok_or("expected a field in NAME: VALUE form")?;
-    Ok((name.to_owned(), value.trim_matches([' ', '\t']).to_owned()))
-}
-
-fn parse_option(input: &str) -> Result<(String, String), String> {
-    let (name, value) = input
-        .split_once('=')
-        .ok_or("expected an option in NAME=VALUE form")?;
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("expected an option in NAME=VALUE form".into());
-    }
-    Ok((name.to_owned(), value.to_owned()))
-}
 
 struct LogSelection;
 
@@ -101,86 +71,47 @@ impl SelectionHooks for LogSelection {
     after_help = "Controls: Space play/pause · ↑/↓ volume · [/] speed · 0 reset speed · ←/→ seek 5s · Shift+←/→ seek 30s · Home restart · Esc quit"
 )]
 struct Cli {
-    /// Local media path or FFmpeg URL, such as https://example.com/video.mp4.
-    source: PathBuf,
-    /// HTTP Referer field.
-    #[arg(long, value_name = "URL")]
-    referer: Option<String>,
-    /// HTTP User-Agent field.
-    #[arg(long, value_name = "AGENT")]
-    user_agent: Option<String>,
-    /// Additional HTTP header, repeat for each field.
-    #[arg(long = "header", value_name = "NAME: VALUE", value_parser = parse_header)]
-    headers: Vec<(String, String)>,
-    /// Additional FFmpeg input option, repeat for each option, such as probesize=4194304.
-    #[arg(long = "option", value_name = "NAME=VALUE", value_parser = parse_option)]
-    ffmpeg_options: Vec<(String, String)>,
-    #[arg(long)]
-    mute: bool,
-    /// Try hardware decoders only, allowing GPU readback.
-    #[arg(long, group = "acceleration")]
-    require_hardware: bool,
-    /// Try only hardware paths that can import the decoded frame directly.
-    #[arg(long, group = "acceleration")]
-    require_zero_copy: bool,
-    /// Restrict hardware attempts to the selected backend.
-    #[arg(long, default_value = "auto", value_parser = PossibleValuesParser::new(["auto", "vulkan", "vaapi", "d3d12"]).map(|s| parse_hw_backend(&s).unwrap()))]
-    hw_backend: HardwareBackend,
-    /// Try software decoding only.
-    #[arg(long, group = "acceleration")]
-    software: bool,
-    /// Automatically choose the decode device/GPU and switch when performance drops.
-    #[arg(long)]
-    auto_decode: bool,
-    /// Minimum delivered FPS for automatic decode mode.
-    #[arg(long, requires = "auto_decode")]
-    auto_min_fps: Option<f32>,
+    #[command(flatten)]
+    media: media::MediaArgs,
+    #[command(flatten)]
+    selection: decoding::SelectionArgs,
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<()> {
+    // winit 0.30 falls back to sctk-adwaita client-side decorations while
+    // creating the borderless PiP window; sctk-adwaita 0.10 logs a harmless
+    // warning for the GNOME `icon` button-layout token.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+        .add_directive("sctk_adwaita::buttons=error".parse().unwrap());
     tracing_subscriber::fmt()
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
     let args = Cli::parse();
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoop::new().context("failed to create event loop")?;
     let mut app = App {
-        source: args.source,
+        source: args.media.source,
         media: InputOptions {
-            options: args.ffmpeg_options,
-            referer: args.referer,
-            user_agent: args.user_agent,
-            headers: args.headers,
+            options: args.media.ffmpeg_options,
+            referer: args.media.referer,
+            user_agent: args.media.user_agent,
+            headers: args.media.headers,
         },
+        selection: args.selection.into(),
         options: PlayerOptions {
-            hardware: if args.require_hardware {
-                HardwareAcceleration::RequireHardware
-            } else if args.require_zero_copy {
-                HardwareAcceleration::Required
-            } else if args.software {
-                HardwareAcceleration::Disabled
-            } else {
-                HardwareAcceleration::Preferred
-            },
-            hardware_backend: args.hw_backend,
-            audio: !args.mute,
-            auto_decode: args.auto_decode.then(|| {
-                let mut auto = AutoDecodeOptions::default();
-                if let Some(min_fps) = args.auto_min_fps {
-                    auto.min_fps = min_fps;
-                }
-                auto
-            }),
+            audio: !args.media.mute,
             ..Default::default()
         },
         state: None,
         frames: None,
         error: None,
     };
-    event_loop.run_app(&mut app)?;
+    event_loop.run_app(&mut app).context("event loop failed")?;
     let Some(frames) = app.frames else {
         return match app.error {
             Some(error) => Err(error),
-            None => Err("no window was created".into()),
+            None => bail!("no window was created"),
         };
     };
     info!("Presented {frames} frames");
@@ -188,7 +119,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(error);
     }
     if frames == 0 {
-        return Err("no video frames were presented".into());
+        bail!("no video frames were presented");
     }
     Ok(())
 }
@@ -197,9 +128,10 @@ struct App {
     source: PathBuf,
     media: InputOptions,
     options: PlayerOptions,
+    selection: SelectionOptions,
     state: Option<State>,
     frames: Option<u64>,
-    error: Option<Box<dyn Error>>,
+    error: Option<Error>,
 }
 
 impl ApplicationHandler for App {
@@ -243,7 +175,13 @@ impl ApplicationHandler for App {
         if self.state.is_some() {
             return;
         }
-        match start(&self.source, &self.media, self.options, event_loop) {
+        match start(
+            &self.source,
+            &self.media,
+            self.options,
+            self.selection,
+            event_loop,
+        ) {
             Ok(mut state) => {
                 state.refresh_title();
                 state.main_view.window.request_redraw();
@@ -325,6 +263,7 @@ struct WindowView {
     // The surface keeps the window handle alive, so it can outlive `window`.
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    target_format: wgpu::TextureFormat,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     renderer: egui_wgpu::Renderer,
@@ -365,9 +304,14 @@ impl HasDisplayHandle for LocalClipboardDisplay {
 fn create_window_view(
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    adapter: &wgpu::Adapter,
     device: &wgpu::Device,
-) -> Result<WindowView, Box<dyn Error>> {
+) -> Result<WindowView> {
+    let size = window.inner_size();
+    let (config, target_format) =
+        video_player::egui::surface_config(&surface, adapter, size.width, size.height)
+            .context("the GPU cannot present to this window")?;
+    surface.configure(device, &config);
     let egui_ctx = egui::Context::default();
     video_player::egui::install_cjk_font_provider(&egui_ctx);
     egui_ctx.set_visuals(egui::Visuals::dark());
@@ -382,11 +326,12 @@ fn create_window_view(
     let mut viewport_info = egui::ViewportInfo::default();
     egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, window.as_ref(), true);
     let renderer =
-        egui_wgpu::Renderer::new(device, config.format, egui_wgpu::RendererOptions::default());
+        egui_wgpu::Renderer::new(device, target_format, egui_wgpu::RendererOptions::default());
     Ok(WindowView {
         window,
         surface,
         config,
+        target_format,
         egui_ctx,
         egui_state,
         renderer,
@@ -399,42 +344,32 @@ fn start(
     source: &Path,
     media: &InputOptions,
     options: PlayerOptions,
+    selection: SelectionOptions,
     event_loop: &ActiveEventLoop,
-) -> Result<State, Box<dyn Error>> {
+) -> Result<State> {
     let window = Arc::new(
-        event_loop.create_window(
-            Window::default_attributes()
-                .with_title("video-player — egui")
-                .with_inner_size(LogicalSize::new(1100.0, 660.0)),
-        )?,
+        event_loop
+            .create_window(
+                Window::default_attributes()
+                    .with_title("video-player — egui")
+                    .with_inner_size(LogicalSize::new(1100.0, 660.0)),
+            )
+            .context("failed to create window")?,
     );
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = backend::playback_backends(options);
+    descriptor.backends = selection.backends();
     let instance = wgpu::Instance::new(descriptor);
-    let surface = instance.create_surface(window.clone())?;
-    let adapters = block_on(backend::surface_adapters(&instance, &surface, options))?;
-    let input = MediaInput::open_with_options(source, media)?;
+    let surface = instance
+        .create_surface(window.clone())
+        .context("failed to create window surface")?;
+    let adapters = pollster::block_on(selection.surface_adapters(&instance, &surface))
+        .context("failed to query surface adapters")?;
+    let input = MediaInput::open_with_options(source, media)
+        .with_context(|| format!("failed to open {}", source.display()))?;
     info!(video = ?input.video(), "Probed video stream");
-    let (adapter, player, device, queue) = if options.auto_decode.is_some() {
-        let adapter = backend::preferred_display_adapter(&adapters)
-            .cloned()
-            .ok_or("the GPU cannot present to this window")?;
-        let descriptor = wgpu::DeviceDescriptor::default();
-        let (device, queue) = block_on(backend::request_render_device(
-            &adapter,
-            &descriptor,
-            options,
-        ))?;
-        let player =
-            Player::open_input_auto(input, &device, &queue, Some(&adapter), &adapters, options)?;
-        info!(
-            backend = player.decode_backend_name(),
-            "Automatic decoder selected"
-        );
-        (adapter, player, device, queue)
-    } else {
+    let (adapter, player, device, queue) = {
         let mut selection_hooks = LogSelection;
-        let opened = block_on(backend::select_player_with_hooks(
+        let opened = pollster::block_on(selection.select_player_with_hooks(
             input,
             &adapters,
             &wgpu::DeviceDescriptor::default(),
@@ -447,12 +382,7 @@ fn start(
         let queue = player.queue().clone();
         (adapter, player, device, queue)
     };
-    let size = window.inner_size();
-    let config = surface
-        .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-        .ok_or("the GPU cannot present to this window")?;
-    surface.configure(&device, &config);
-    let main_view = create_window_view(window, surface, config, &device)?;
+    let main_view = create_window_view(window, surface, &adapter, &device)?;
 
     let pip_request = Arc::new(AtomicBool::new(false));
     let pip_flag = pip_request.clone();
@@ -461,7 +391,8 @@ fn start(
         .retry_source(
             PlayerRequest::new(source)
                 .media(media.clone())
-                .options(options),
+                .options(options)
+                .selection(selection),
         )
         .initial_state(InitialState::playing())
         .controls(
@@ -472,7 +403,7 @@ fn start(
                 .with_stats(true),
         )
         .theme(PlayerTheme::Dark)
-        .strings(Strings::chinese())
+        .language("zh-CN".parse().expect("valid language identifier"))
         .extra_controls_with_state(|ui, state, player| {
             ui.label(format!("{:.0} fps", state.fps));
             if ui.button("+10s").clicked() {
@@ -503,7 +434,8 @@ fn start(
             let _ = ctx.retry_button(ui);
             true
         })
-        .build()?;
+        .build()
+        .context("failed to build video player")?;
 
     let filename = if source.to_str().is_some_and(|text| text.contains("://")) {
         "Network video".into()
@@ -582,7 +514,7 @@ impl State {
         }
     }
 
-    fn toggle_pip(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
+    fn toggle_pip(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         if self.pip_view.is_some() {
             self.close_pip();
             return Ok(());
@@ -607,14 +539,17 @@ impl State {
                 .max(monitor_position.y);
             attributes = attributes.with_position(PhysicalPosition::new(x, y));
         }
-        let window = Arc::new(event_loop.create_window(attributes)?);
-        let surface = self.instance.create_surface(window.clone())?;
-        let size = window.inner_size();
-        let config = surface
-            .get_default_config(&self.adapter, size.width.max(1), size.height.max(1))
-            .ok_or("the GPU cannot present to the picture-in-picture window")?;
-        surface.configure(&self.device, &config);
-        let mut pip = create_window_view(window, surface, config, &self.device)?;
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .context("failed to create picture-in-picture window")?,
+        );
+        let surface = self
+            .instance
+            .create_surface(window.clone())
+            .context("failed to create picture-in-picture surface")?;
+        let mut pip = create_window_view(window, surface, &self.adapter, &self.device)
+            .context("failed to initialize picture-in-picture rendering")?;
         self.video
             .move_to_renderer(&mut self.main_view.renderer, &mut pip.renderer);
         self.pip_view = Some(pip);
@@ -632,7 +567,7 @@ impl State {
         let Some(state) = self.video.state() else {
             return;
         };
-        let status = status_text(state.status, self.video.strings());
+        let status = format!("{:?}", state.status);
         let total = state.duration.map_or_else(|| "--:--".into(), format_time);
         let volume = if !self.audio_enabled {
             "Muted".to_owned()
@@ -657,7 +592,7 @@ impl State {
         }
     }
 
-    fn redraw(&mut self, window_id: WindowId) -> Result<(), Box<dyn Error>> {
+    fn redraw(&mut self, window_id: WindowId) -> Result<()> {
         let device = self.device.clone();
         let queue = self.queue.clone();
         let is_main = self.main_view.window.id() == window_id;
@@ -711,11 +646,12 @@ fn render_window(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     draw: impl FnOnce(&mut egui::Ui, &mut egui_wgpu::Renderer) -> Result<(), PlayerError>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<()> {
     let WindowView {
         window,
         surface,
         config,
+        target_format,
         egui_ctx,
         egui_state,
         renderer,
@@ -778,9 +714,10 @@ fn render_window(
         }
         _ => return Ok(()),
     };
-    let texture_view = texture
-        .texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
+    let texture_view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(*target_format),
+        ..Default::default()
+    });
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("egui"),
     });
@@ -817,35 +754,4 @@ fn render_window(
         }
     }
     Ok(())
-}
-
-fn status_text(status: PlaybackStatusKind, strings: &Strings) -> &str {
-    match status {
-        PlaybackStatusKind::Paused => &strings.status_paused,
-        PlaybackStatusKind::Buffering => &strings.status_buffering,
-        PlaybackStatusKind::Playing => &strings.status_playing,
-        PlaybackStatusKind::Seeking => &strings.status_seeking,
-        PlaybackStatusKind::Finished => &strings.status_finished,
-        PlaybackStatusKind::Failed => &strings.status_failed,
-    }
-}
-
-fn block_on<T>(operation: impl Future<Output = T>) -> T {
-    struct WakeThread(thread::Thread);
-
-    impl Wake for WakeThread {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let waker = Waker::from(Arc::new(WakeThread(thread::current())));
-    let mut context = Context::from_waker(&waker);
-    let mut operation = pin!(operation);
-    loop {
-        match operation.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => thread::park(),
-        }
-    }
 }

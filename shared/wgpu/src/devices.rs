@@ -115,11 +115,14 @@ impl SelectionOptions {
         queue: &wgpu::Queue,
         options: PlayerOptions,
     ) -> Result<Player, Error> {
+        #[cfg(target_os = "linux")]
         let adapters = if self.runtime.is_some() && self.readback {
             enumerate_adapters_sync(self)
         } else {
             Vec::new()
         };
+        #[cfg(not(target_os = "linux"))]
+        let adapters = Vec::new();
         self.prepare_on_target(input, device, queue, &adapters, options, None)
             .map(PreparedPlayer::into_player)
     }
@@ -269,18 +272,24 @@ pub(super) async fn request(
     Ok((device, queue, None))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn enumerate_adapters_sync(options: SelectionOptions) -> Vec<wgpu::Adapter> {
     let backends = options.backends();
+    // Never enable validation/debug layers on a temporary enumeration instance:
+    // on Windows D3D12, calling EnableDebugLayer() after a device already exists
+    // in the process removes all active D3D12 devices (DXGI_ERROR_DEVICE_RESET).
     #[cfg(wgpu_30)]
     let instance = {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backends;
+        descriptor.flags = wgpu::InstanceFlags::empty();
         wgpu::Instance::new(descriptor)
     };
     #[cfg(wgpu_27)]
     let instance = {
         let descriptor = wgpu::InstanceDescriptor {
             backends,
+            flags: wgpu::InstanceFlags::empty(),
             ..Default::default()
         };
         wgpu::Instance::new(&descriptor)

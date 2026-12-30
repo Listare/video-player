@@ -8,6 +8,80 @@ use rodio::{OutputStreamBuilder, Sink, buffer::SamplesBuffer, mixer::Mixer};
 
 use crate::Error;
 
+// CPAL's ALSA backend prefers 44.1 kHz whenever the device accepts it.
+// PipeWire's ALSA bridge accepts multiple rates even on a fixed-rate graph.
+#[cfg(target_os = "linux")]
+fn pipewire_rate(settings: &str) -> Option<u32> {
+    let rate = |key| {
+        settings.lines().find_map(|line| {
+            let (_, rest) = line.split_once("key:'")?;
+            let (name, rest) = rest.split_once('\'')?;
+            if name != key {
+                return None;
+            }
+            let value = rest.split_once("value:'")?.1.split_once('\'')?.0;
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|rate| (8_000..=384_000).contains(rate))
+        })
+    };
+    rate("clock.force-rate").or_else(|| rate("clock.rate"))
+}
+
+#[cfg(target_os = "linux")]
+fn query_pipewire_rate() -> Option<u32> {
+    use std::{
+        process::{Command, Stdio},
+        time::Instant,
+    };
+
+    // Query once per shared stream. A stalled or absent daemon must not
+    // prevent playback on standalone ALSA or PulseAudio systems.
+    let mut child = Command::new("pw-metadata")
+        .args(["-n", "settings", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let output = child.wait_with_output().ok()?;
+                return pipewire_rate(&String::from_utf8_lossy(&output.stdout));
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < Duration::from_millis(200) => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn open_output_stream() -> Result<rodio::OutputStream, rodio::StreamError> {
+    #[cfg(target_os = "linux")]
+    {
+        let rate = query_pipewire_rate().unwrap_or(48_000);
+        match OutputStreamBuilder::from_default_device()
+            .and_then(|builder| builder.with_sample_rate(rate).open_stream())
+        {
+            Ok(stream) => return Ok(stream),
+            Err(_error) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(rate, error = %_error, "Preferred audio rate unavailable, trying device defaults");
+            }
+        }
+    }
+    OutputStreamBuilder::open_default_stream()
+}
+
 // Keep the native stream on its owner thread. Decoder workers only share
 // the mixer and each uses a separate, independently paused sink.
 struct SharedOutput {
@@ -28,7 +102,7 @@ impl SharedOutput {
         thread::Builder::new()
             .name("video-audio".into())
             .spawn(move || {
-                let mut stream = match OutputStreamBuilder::open_default_stream() {
+                let mut stream = match open_output_stream() {
                     Ok(stream) => stream,
                     Err(error) => {
                         let _ = tx.send(Err(Error::Audio(error.to_string())));
@@ -175,6 +249,25 @@ impl AudioOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_clock_honors_active_override_and_ignores_unrelated_metadata() {
+        let settings = "update: id:0 key:'clock.allowed-rates' value:'[ 44100 48000 ]' type:''
+update: id:0 key:'clock.rate' value:'48000' type:''
+update: id:0 key:'clock.force-rate' value:'0' type:''";
+        assert_eq!(pipewire_rate(settings), Some(48_000));
+        assert_eq!(
+            pipewire_rate(&settings.replace("value:'0'", "value:'96000'")),
+            Some(96_000)
+        );
+        assert_eq!(
+            pipewire_rate(&settings.replace("value:'48000'", "value:'44100'")),
+            Some(44_100)
+        );
+        assert_eq!(pipewire_rate("key:'clock.rate' value:'0'"), None);
+        assert_eq!(pipewire_rate(""), None);
+    }
 
     #[test]
     #[ignore = "requires a default audio output device"]

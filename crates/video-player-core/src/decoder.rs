@@ -318,6 +318,21 @@ impl Decoder {
     /// Pass zero capacity to query an upper bound in stereo frames. Each frame
     /// needs two floats in `output`. Set `flush` at end of stream to drain the resampler.
     pub fn audio(&mut self, output: &mut [f32], capacity: i32, flush: bool) -> Result<i32, Error> {
+        self.audio_at_rate(output, capacity, flush, 48_000)
+    }
+
+    /// Convert directly to the output device rate. Use the same rate for the
+    /// capacity query, conversion and drain calls throughout a playback session.
+    pub fn audio_at_rate(
+        &mut self,
+        output: &mut [f32],
+        capacity: i32,
+        flush: bool,
+        rate: u32,
+    ) -> Result<i32, Error> {
+        if rate == 0 || rate > i32::MAX as u32 {
+            return Err(Error::Configuration("invalid audio output rate"));
+        }
         if capacity < 0 || capacity as usize > output.len() / 2 {
             return Err(Error::Configuration(
                 "audio capacity exceeds the stereo output buffer",
@@ -328,7 +343,9 @@ impl Decoder {
         } else {
             output.as_mut_ptr()
         };
-        ffmpeg(unsafe { ffi::vp_audio(self.pointer(), pointer, capacity, flush.into()) })
+        ffmpeg(unsafe {
+            ffi::vp_audio(self.pointer(), pointer, capacity, flush.into(), rate as i32)
+        })
     }
 }
 
@@ -438,6 +455,33 @@ impl Drop for DmaBufExport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "VIDEO_PLAYER_AUDIO_FILE must contain video and exactly one second of 44.1 kHz PCM"]
+    fn resamples_directly_to_requested_output_rate() {
+        let path = std::env::var("VIDEO_PLAYER_AUDIO_FILE").unwrap();
+        for rate in [44_100, 48_000, 96_000] {
+            let (mut decoder, _, _) = crate::MediaInput::open(&path).unwrap().into_parts();
+            decoder.start(true, None).unwrap();
+            let mut total = 0;
+            loop {
+                let flush = match decoder.next().unwrap() {
+                    FrameEvent::Video(_) => continue,
+                    FrameEvent::Audio(_) => false,
+                    FrameEvent::EndOfStream => true,
+                };
+                let capacity = decoder.audio_at_rate(&mut [], 0, flush, rate).unwrap();
+                let mut samples = vec![0.; capacity as usize * 2];
+                total += decoder
+                    .audio_at_rate(&mut samples, capacity, flush, rate)
+                    .unwrap();
+                if flush {
+                    break;
+                }
+            }
+            assert_eq!(total, rate as i32);
+        }
+    }
 
     #[test]
     fn software_frame_replays_into_native_and_rgba_targets() {

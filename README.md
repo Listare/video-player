@@ -2,6 +2,8 @@
 
 Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`libavutil`、`libswresample` 和 `libswscale`。视频输出为可供应用采样的 wgpu RGBA8 纹理，音频由 rodio 播放。
 
+播放器和后台候选共用一个输出设备，各自使用独立的音频队列。最后一个播放器关闭后保留输出流 5 秒，便于切换或重连。正常倍速下 FFmpeg 直接转换到 rodio 协商的输出采样率。独立使用 core 时可通过 `Decoder::audio_at_rate` 指定采样率，原有 `Decoder::audio` 仍输出 48 kHz。
+
 ## 工作区结构
 
 工程按职责拆为多个 crate，根 crate `video-player` 只负责用 feature 重导出子 crate：

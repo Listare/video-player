@@ -157,8 +157,8 @@ pub(super) fn can_import(adapter: &wgpu::Adapter, backend: HardwareBackend, code
 }
 
 impl SelectionOptions {
-    /// Select a decoder for an existing renderer. With runtime monitoring enabled,
-    /// also discover other adapters for readback and later performance fallback.
+    /// Select a decoder for an existing renderer. Discover VA-API readback
+    /// devices at startup independently of runtime performance monitoring.
     pub fn select_on_device(
         self,
         input: MediaInput,
@@ -167,7 +167,7 @@ impl SelectionOptions {
         options: PlayerOptions,
     ) -> Result<Player, Error> {
         #[cfg(target_os = "linux")]
-        let adapters = if self.runtime.is_some() && self.readback {
+        let adapters = if self.allows(DecodeMethod::Readback(HardwareBackend::Vaapi)) {
             enumerate_adapters_sync(self)
         } else {
             Vec::new()
@@ -606,6 +606,22 @@ mod tests {
         eprintln!("selected {:?}", opened.decode_path());
         assert_eq!(opened.method(), opened.decode_path());
         let player = opened.player();
+        // Startup selection must still verify a frame, with no performance
+        // monitor or background probes once an eligible decoder works.
+        let mut fixed = SelectionOptions::default()
+            .select_on_device(
+                MediaInput::open(&path).unwrap(),
+                player.device(),
+                player.queue(),
+                options,
+            )
+            .unwrap();
+        fixed.defer_live_switches();
+        fixed.play();
+        assert!(fixed.update().unwrap().is_some());
+        assert!(!fixed.is_auto_decode());
+        assert!(fixed.live_switch().is_none());
+        drop(fixed);
         // An explicit request must fail instead of silently trying software.
         assert!(
             Player::open_on_device(

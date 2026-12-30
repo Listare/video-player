@@ -202,10 +202,7 @@ unsafe extern "C" {
     #[cfg(windows)]
     pub fn vp_d3d12_frame(decoder: *const c_void, device: usize, frame: *mut D3d12Frame) -> c_int;
     #[cfg(windows)]
-    pub fn vp_d3d11_shared_frame(
-        decoder: *mut c_void,
-        frame: *mut D3d11SharedFrame,
-    ) -> c_int;
+    pub fn vp_d3d11_shared_frame(decoder: *mut c_void, frame: *mut D3d11SharedFrame) -> c_int;
     pub fn vp_rgba(
         decoder: *mut c_void,
         destination: *mut u8,
@@ -213,7 +210,12 @@ unsafe extern "C" {
         width: c_int,
         height: c_int,
     ) -> c_int;
-    pub fn vp_audio(decoder: *mut c_void, output: *mut f32, capacity: c_int, flush: c_int)
-    -> c_int;
+    pub fn vp_audio(
+        decoder: *mut c_void,
+        output: *mut f32,
+        capacity: c_int,
+        flush: c_int,
+        output_rate: c_int,
+    ) -> c_int;
     pub fn vp_error(code: c_int, output: *mut c_char, size: usize);
 }

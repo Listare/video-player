@@ -989,8 +989,10 @@ impl Player {
         self.seek_frame = None;
         self.clock = position;
         self.next_video_pts = position;
-        self.audio_start =
-            position.as_secs() * 48_000 + u64::from(position.subsec_micros()) * 48_000 / 1_000_000;
+        self.audio_start = self
+            .audio
+            .as_ref()
+            .map_or(0, |audio| audio.frame_offset(position));
         self.audio_cursor = self.audio_start;
         self.eof = false;
         self.seeking = true;
@@ -1061,8 +1063,9 @@ impl Player {
             if audio.is_empty() {
                 return Duration::ZERO;
             }
-            let end = Duration::from_secs(self.audio_cursor / 48_000)
-                + Duration::from_nanos(self.audio_cursor % 48_000 * 1_000_000_000 / 48_000);
+            let rate = u64::from(audio.sample_rate());
+            let end = Duration::from_secs(self.audio_cursor / rate)
+                + Duration::from_nanos(self.audio_cursor % rate * 1_000_000_000 / rate);
             end.saturating_sub(position)
         });
         PlaybackInfo {
@@ -1634,8 +1637,7 @@ impl Player {
                 && let Ok(sink) = audio.prepare_sink(volume, speed)
             {
                 audio.install_sink(sink);
-                self.audio_start =
-                    pts.as_secs() * 48_000 + u64::from(pts.subsec_micros()) * 48_000 / 1_000_000;
+                self.audio_start = audio.frame_offset(pts);
                 self.audio_cursor = self.audio_start;
                 if playing {
                     audio.play();
@@ -1779,24 +1781,27 @@ impl Player {
     fn enqueue_audio(&mut self, pts: Option<i64>) -> Result<(), Error> {
         let flush = pts.is_none();
         if let Some(audio) = &self.audio {
-            let capacity = self.decoder.audio(&mut [], 0, flush)?;
+            let rate = audio.sample_rate();
+            let capacity = self.decoder.audio_at_rate(&mut [], 0, flush, rate)?;
             if capacity != 0 {
                 let mut samples = vec![0.0f32; capacity as usize * 2];
-                let frames = self.decoder.audio(&mut samples, capacity, flush)?;
+                let frames = self
+                    .decoder
+                    .audio_at_rate(&mut samples, capacity, flush, rate)?;
                 samples.truncate(frames as usize * 2);
                 if let Some(pts) = pts.filter(|pts| *pts != i64::MIN) {
-                    let start = pts.max(0) as u64 / 1_000_000 * 48_000
-                        + pts.max(0) as u64 % 1_000_000 * 48_000 / 1_000_000;
+                    let start = audio.frame_offset(Duration::from_micros(pts.max(0) as u64));
+                    let tolerance = u64::from(rate) / 100;
                     let gap = start.saturating_sub(self.audio_cursor);
                     // Ignore small differences from timestamp rounding and resampler latency.
-                    if gap > 480 {
+                    if gap > tolerance {
                         let count = usize::try_from(gap.saturating_mul(2)).map_err(|_| {
                             Error::Configuration("audio timestamp exceeds address space")
                         })?;
                         audio.append_silence(count);
                         self.audio_cursor = start;
                     } else if start < self.audio_start
-                        || self.audio_cursor.saturating_sub(start) > 480
+                        || self.audio_cursor.saturating_sub(start) > tolerance
                     {
                         let overlap = self.audio_cursor.saturating_sub(start).min(frames as u64);
                         samples.drain(..overlap as usize * 2);

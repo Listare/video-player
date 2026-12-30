@@ -59,7 +59,7 @@ typedef struct {
     struct SwsContext *scaler;
     SwrContext *resampler;
     AVChannelLayout previous_layout;
-    int previous_rate;
+    int previous_rate, output_rate;
     int previous_format;
     int stream[2], active, eof, flush;
     int vaapi_requested, hardware_format_unavailable;
@@ -931,9 +931,10 @@ int vp_rgba(Decoder *decoder, uint8_t *destination, int stride, int width, int h
 }
 
 /* Call with a null output for an upper bound in stereo sample frames. */
-int vp_audio(Decoder *decoder, float *output, int capacity, int flush) {
+int vp_audio(Decoder *decoder, float *output, int capacity, int flush, int output_rate) {
     const AVFrame *frame = decoder->frame;
-    if (!flush && (!decoder->resampler || frame->format != decoder->previous_format ||
+    if (!flush && (!decoder->resampler || output_rate != decoder->output_rate ||
+        frame->format != decoder->previous_format ||
         frame->sample_rate != decoder->previous_rate ||
         av_channel_layout_compare(&frame->ch_layout, &decoder->previous_layout))) {
         AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
@@ -942,7 +943,7 @@ int vp_audio(Decoder *decoder, float *output, int capacity, int flush) {
         int result = av_channel_layout_copy(&decoder->previous_layout, &frame->ch_layout);
         if (result < 0)
             return result;
-        result = swr_alloc_set_opts2(&decoder->resampler, &stereo, AV_SAMPLE_FMT_FLT, 48000,
+        result = swr_alloc_set_opts2(&decoder->resampler, &stereo, AV_SAMPLE_FMT_FLT, output_rate,
             &decoder->previous_layout, frame->format, frame->sample_rate, 0, NULL);
         if (result < 0)
             return result;
@@ -951,6 +952,7 @@ int vp_audio(Decoder *decoder, float *output, int capacity, int flush) {
             return result;
         decoder->previous_format = frame->format;
         decoder->previous_rate = frame->sample_rate;
+        decoder->output_rate = output_rate;
     }
     if (!decoder->resampler)
         return 0;

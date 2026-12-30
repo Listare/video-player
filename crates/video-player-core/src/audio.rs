@@ -1,12 +1,83 @@
-use rodio::{OutputStream, OutputStreamHandle, Sink, buffer::SamplesBuffer};
+use std::{
+    sync::{Arc, Mutex, Weak, mpsc},
+    thread,
+    time::Duration,
+};
+
+use rodio::{OutputStreamBuilder, Sink, buffer::SamplesBuffer, mixer::Mixer};
 
 use crate::Error;
+
+// Keep the native stream on its owner thread. Decoder workers only share
+// the mixer and each uses a separate, independently paused sink.
+struct SharedOutput {
+    mixer: Mixer,
+    sample_rate: u32,
+    released: mpsc::Sender<()>,
+}
+
+static OUTPUT: Mutex<Weak<SharedOutput>> = Mutex::new(Weak::new());
+
+impl SharedOutput {
+    fn acquire() -> Result<Arc<Self>, Error> {
+        let mut cache = OUTPUT.lock().unwrap();
+        if let Some(output) = cache.upgrade() {
+            return Ok(output);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("video-audio".into())
+            .spawn(move || {
+                let mut stream = match OutputStreamBuilder::open_default_stream() {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        let _ = tx.send(Err(Error::Audio(error.to_string())));
+                        return;
+                    }
+                };
+                stream.log_on_drop(false);
+                let (released, changes) = mpsc::channel();
+                let output = Arc::new(Self {
+                    released,
+                    mixer: stream.mixer().clone(),
+                    sample_rate: stream.config().sample_rate(),
+                });
+                #[cfg(feature = "tracing")]
+                tracing::debug!(
+                    sample_rate = output.sample_rate,
+                    "Opened shared audio output"
+                );
+                if tx.send(Ok(output.clone())).is_err() {
+                    return;
+                }
+                // Wait for a player to close, then allow five seconds for
+                // reconnects. Serialize shutdown with cache lookups.
+                while changes.recv().is_ok() {
+                    while changes.recv_timeout(Duration::from_secs(5)).is_ok() {}
+                    let mut cache = OUTPUT.lock().unwrap();
+                    if Arc::strong_count(&output) == 1 {
+                        *cache = Weak::new();
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| Error::Audio(e.to_string()))?;
+        let output = rx.recv().map_err(|e| Error::Audio(e.to_string()))??;
+        *cache = Arc::downgrade(&output);
+        Ok(output)
+    }
+}
 
 /// An active audio output sink.
 pub struct AudioOutput {
     sink: Sink,
-    handle: OutputStreamHandle,
-    _stream: OutputStream,
+    output: Arc<SharedOutput>,
+}
+
+impl Drop for AudioOutput {
+    fn drop(&mut self) {
+        let _ = self.output.released.send(());
+    }
 }
 
 /// A replacement sink created before a seek commits.
@@ -17,16 +88,25 @@ pub struct AudioSink {
 impl AudioOutput {
     /// Open the default audio output device and create a paused sink.
     pub fn open(volume: f32) -> Result<Self, Error> {
-        let (stream, handle) =
-            OutputStream::try_default().map_err(|error| Error::Audio(error.to_string()))?;
-        let sink = Sink::try_new(&handle).map_err(|error| Error::Audio(error.to_string()))?;
+        let output = SharedOutput::acquire()?;
+        let sink = Sink::connect_new(&output.mixer);
         sink.set_volume(volume);
         sink.pause();
-        Ok(Self {
-            sink,
-            handle,
-            _stream: stream,
-        })
+        Ok(Self { sink, output })
+    }
+
+    /// Negotiated mixer rate, including fallback device configurations.
+    pub fn sample_rate(&self) -> u32 {
+        self.output.sample_rate
+    }
+
+    /// Convert a media timestamp to a stereo frame offset.
+    pub fn frame_offset(&self, position: Duration) -> u64 {
+        let rate = u64::from(self.sample_rate());
+        position
+            .as_secs()
+            .saturating_mul(rate)
+            .saturating_add(u64::from(position.subsec_nanos()) * rate / 1_000_000_000)
     }
 
     /// Resume the output queue.
@@ -61,20 +141,24 @@ impl AudioOutput {
 
     /// Append `count` silent samples to the stereo output.
     pub fn append_silence(&self, count: usize) {
-        self.sink
-            .append(rodio::source::Zero::<f32>::new_samples(2, 48_000, count));
+        self.sink.append(rodio::source::Zero::new_samples(
+            2,
+            self.sample_rate(),
+            count,
+        ));
     }
 
-    /// Append interleaved stereo samples at 48 kHz.
+    /// Append interleaved stereo samples at the mixer rate.
     pub fn append_samples(&self, samples: Vec<f32>) {
         if !samples.is_empty() {
-            self.sink.append(SamplesBuffer::new(2, 48_000, samples));
+            self.sink
+                .append(SamplesBuffer::new(2, self.sample_rate(), samples));
         }
     }
 
     /// Prepare a paused replacement sink without touching the current one.
     pub fn prepare_sink(&self, volume: f32, speed: f32) -> Result<AudioSink, Error> {
-        let sink = Sink::try_new(&self.handle).map_err(|error| Error::Audio(error.to_string()))?;
+        let sink = Sink::connect_new(&self.output.mixer);
         sink.pause();
         sink.set_volume(volume);
         sink.set_speed(speed);
@@ -85,5 +169,38 @@ impl AudioOutput {
     pub fn install_sink(&mut self, replacement: AudioSink) {
         self.sink.stop();
         self.sink = replacement.sink;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a default audio output device"]
+    fn candidates_and_reconnects_share_one_stream_but_have_separate_sinks() {
+        let active = AudioOutput::open(0.0).unwrap();
+        let original = Arc::downgrade(&active.output);
+        let candidate = thread::spawn(|| AudioOutput::open(0.0).unwrap())
+            .join()
+            .unwrap();
+        assert!(Arc::ptr_eq(&active.output, &candidate.output));
+        eprintln!("Negotiated sample rate: {}", active.sample_rate());
+        assert_eq!(
+            active.frame_offset(Duration::from_millis(1500)),
+            u64::from(active.sample_rate()) * 3 / 2
+        );
+        active.play();
+        assert!(candidate.sink.is_paused());
+        candidate.append_silence(200);
+        assert!(active.is_empty());
+        assert!(!candidate.is_empty());
+        drop(active);
+        drop(candidate);
+        let reopened = AudioOutput::open(0.0).unwrap();
+        assert!(Weak::ptr_eq(&original, &Arc::downgrade(&reopened.output)));
+        drop(reopened);
+        thread::sleep(Duration::from_secs(6));
+        assert!(original.upgrade().is_none());
     }
 }

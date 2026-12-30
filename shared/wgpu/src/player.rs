@@ -66,6 +66,10 @@ struct PerformanceSample {
 }
 
 impl PerformanceSample {
+    fn meets_target(self, target: f32) -> bool {
+        self.observed_fps + 0.5 >= target && self.skip_ratio <= 0.1
+    }
+
     fn cmp_quality(self, other: Self) -> std::cmp::Ordering {
         self.observed_fps
             .total_cmp(&other.observed_fps)
@@ -73,7 +77,12 @@ impl PerformanceSample {
     }
 }
 
+#[derive(Clone)]
 struct AutoDecodeState {
+    live: bool,
+    slow_windows: u8,
+    retry_at: Instant,
+    retry_delay: Duration,
     policy: AutoDecodeOptions,
     candidates: Vec<DecodeBackend>,
     samples: Vec<Option<PerformanceSample>>,
@@ -102,6 +111,10 @@ impl AutoDecodeState {
             failed,
             slow_devices: Vec::new(),
             current,
+            live: false,
+            slow_windows: 0,
+            retry_at: Instant::now(),
+            retry_delay: Duration::from_secs(30),
             switches: 0,
             exhausted: false,
             window_start: None,
@@ -111,8 +124,47 @@ impl AutoDecodeState {
         }
     }
 
+    fn recovery_candidate(&self, now: Instant) -> Option<usize> {
+        if now < self.retry_at || self.switches == 0 {
+            return None;
+        }
+        (0..self.current).find(|&i| {
+            !self.failed[i] && self.candidates[i].method.is_hardware() && self.samples[i].is_some()
+        })
+    }
+
+    fn defer_retry(&mut self, now: Instant) {
+        self.retry_delay = (self.retry_delay * 2).min(Duration::from_secs(300));
+        self.retry_at = now + self.retry_delay;
+    }
+
+    fn restart_ranking(&mut self) {
+        self.slow_devices.clear();
+        self.samples.fill(None);
+        self.exhausted = false;
+        self.reset_window();
+    }
+
+    fn reset_window(&mut self) {
+        self.window_start = None;
+        self.slow_windows = 0;
+    }
+
+    fn observe(&mut self, sample: PerformanceSample, target: f32) -> bool {
+        self.record_sample(sample);
+        if !sample.meets_target(target) {
+            self.slow_windows = self.slow_windows.saturating_add(1);
+        } else {
+            self.slow_windows = 0;
+        }
+        self.slow_windows >= 3
+    }
+
     fn record_sample(&mut self, sample: PerformanceSample) {
-        if let Some(slot) = self.samples.get_mut(self.current) {
+        // Rank by demonstrated throughput so a stall cannot erase a healthy window.
+        if let Some(slot) = self.samples.get_mut(self.current)
+            && slot.is_none_or(|old| sample.cmp_quality(old).is_gt())
+        {
             *slot = Some(sample);
         }
     }
@@ -154,9 +206,7 @@ impl AutoDecodeState {
             .filter(|(index, _)| !self.failed.get(*index).copied().unwrap_or(false))
             .filter_map(|(index, sample)| sample.map(|sample| (index, sample)))
             .collect();
-        tried.sort_by(|(a_idx, a), (b_idx, b)| {
-            b.cmp_quality(*a).then_with(|| a_idx.cmp(b_idx))
-        });
+        tried.sort_by(|(a_idx, a), (b_idx, b)| b.cmp_quality(*a).then_with(|| a_idx.cmp(b_idx)));
         tried.into_iter().map(|(index, _)| index).collect()
     }
 
@@ -190,17 +240,23 @@ impl AutoDecodeState {
         let current = self.candidates.get(self.current)?;
         if current.method.is_hardware() && !self.is_device_slow(current) {
             if let Some((index, _)) =
-                self.candidates.iter().enumerate().find(|(index, candidate)| {
-                    !self.failed.get(*index).copied().unwrap_or(false)
-                        && candidate.method.is_hardware()
-                        && candidate.device_key == current.device_key
-                })
+                self.candidates
+                    .iter()
+                    .enumerate()
+                    .find(|(index, candidate)| {
+                        !self.failed.get(*index).copied().unwrap_or(false)
+                            && candidate.method.is_hardware()
+                            && candidate.device_key == current.device_key
+                    })
             {
                 return Some(index);
             }
         }
-        if let Some((index, _)) =
-            self.candidates.iter().enumerate().find(|(index, candidate)| {
+        if let Some((index, _)) = self
+            .candidates
+            .iter()
+            .enumerate()
+            .find(|(index, candidate)| {
                 !self.failed.get(*index).copied().unwrap_or(false)
                     && !self.is_device_slow(candidate)
             })
@@ -212,6 +268,189 @@ impl AutoDecodeState {
             .enumerate()
             .find(|(index, _)| !self.failed.get(*index).copied().unwrap_or(false))
             .map(|(index, _)| index)
+    }
+}
+
+/// Reason for preparing a replacement on a background thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LiveProbeKind {
+    /// Current playback has stayed below target.
+    Fallback,
+    /// Retest previously slow hardware after its cooldown.
+    Recovery,
+}
+
+/// A snapshot of the fallback order. Prepare it on another thread while the
+/// active player keeps decoding. No FFmpeg contexts cross thread boundaries.
+pub struct LiveSwitch {
+    speed: f32,
+    recovery: Option<usize>,
+    state: AutoDecodeState,
+    options: PlayerOptions,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl LiveSwitch {
+    /// Reason for this probe.
+    pub fn kind(&self) -> LiveProbeKind {
+        if self.recovery.is_some() {
+            LiveProbeKind::Recovery
+        } else {
+            LiveProbeKind::Fallback
+        }
+    }
+
+    /// Open a separate live input and verify a candidate's first rendered frame.
+    /// None means the active player is still the best available choice.
+    pub fn prepare(
+        self,
+        open: impl Fn() -> Result<MediaInput, Error>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Player>, Error> {
+        let mut state = self.state;
+        state.mark_current_device_slow();
+
+        let mut cursor = state.current;
+        loop {
+            if cancelled() {
+                return Ok(None);
+            }
+            let next = if let Some(index) = self.recovery {
+                index
+            } else if let Some(index) = state.next_for_low_performance(cursor) {
+                index
+            } else {
+                state.exhausted = true;
+                let Some(best) = state.ranked_tried_indices().first().copied() else {
+                    return Ok(None);
+                };
+                if best == state.current || Instant::now() < state.retry_at {
+                    return Ok(None);
+                }
+                best
+            };
+            let backend = state.candidates[next].clone();
+            #[cfg(feature = "tracing")]
+            tracing::info!(candidate = %backend.label, "Preparing live decoder in background");
+            // Device creation can take seconds. Connect afterwards so the
+            // candidate does not start from a stale backlog of live packets.
+            if !state.exhausted {
+                cursor = next;
+            }
+            let device = match backend.open(&self.device) {
+                Ok(device) => device,
+                Err(error) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(candidate = %backend.label, %error, "Live decoder unavailable");
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = error;
+                    if self.recovery.is_some() {
+                        return Ok(None);
+                    }
+                    state.mark_candidate_failed(next);
+                    continue;
+                }
+            };
+            if cancelled() {
+                return Ok(None);
+            }
+            let input = open()?;
+            if cancelled() {
+                return Ok(None);
+            }
+            match input.prepare_frame(
+                &self.device,
+                &self.queue,
+                backend,
+                self.options,
+                device.as_ref(),
+                None,
+            ) {
+                Ok(prepared) => {
+                    let mut player = prepared.into_player();
+                    player.set_speed(self.speed)?;
+                    if self.recovery.is_some() || state.exhausted {
+                        if !player.verify_recovery(state.policy, &cancelled)? {
+                            return Ok(None);
+                        }
+                        player.set_volume(self.options.volume)?;
+                        state.restart_ranking();
+                        state.retry_delay = Duration::from_secs(30);
+                    }
+                    state.retry_at = Instant::now() + state.retry_delay;
+                    state.current = next;
+                    state.switches = state.switches.saturating_add(1);
+                    state.reset_window();
+                    state.warmup_until = Instant::now() + state.policy.warmup;
+                    player.auto = Some(state);
+                    return Ok(Some(player));
+                }
+                Err(failed) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(candidate = %state.candidates[next].label, error = %failed.error, "Live decoder unavailable");
+                    if self.recovery.is_some() {
+                        return Ok(None);
+                    }
+                    state.mark_candidate_failed(next);
+                    drop(failed);
+                }
+            }
+        }
+    }
+}
+
+impl Player {
+    /// Defer performance fallback to the live playback worker.
+    pub fn defer_live_switches(&mut self) {
+        if let Some(auto) = &mut self.auto {
+            auto.live = true;
+        }
+    }
+
+    /// Check whether a pending probe is still relevant.
+    pub fn live_probe_kind(&self) -> Option<LiveProbeKind> {
+        let auto = self.auto.as_ref()?;
+        if !auto.live || !self.is_playing() || self.eof {
+            return None;
+        }
+        if auto.recovery_candidate(Instant::now()).is_some() {
+            return Some(LiveProbeKind::Recovery);
+        }
+        (!auto.exhausted && auto.slow_windows >= 3).then_some(LiveProbeKind::Fallback)
+    }
+
+    /// Snapshot the current candidate order without disturbing playback.
+    pub fn live_switch(&self) -> Option<LiveSwitch> {
+        let recovery = self.live_probe_kind()?;
+        let state = self.auto.clone()?;
+        Some(LiveSwitch {
+            speed: self.speed,
+            recovery: if recovery == LiveProbeKind::Recovery {
+                state.recovery_candidate(Instant::now())
+            } else {
+                None
+            },
+            state,
+            options: self.options,
+            device: self.device().clone(),
+            queue: self.queue().clone(),
+        })
+    }
+
+    /// Keep playing after a failed probe and back off before retrying.
+    pub fn finish_live_probe(&mut self, kind: LiveProbeKind) {
+        if let Some(auto) = &mut self.auto {
+            if kind == LiveProbeKind::Recovery {
+                auto.defer_retry(Instant::now());
+            } else {
+                auto.exhausted = true;
+                if auto.retry_at <= Instant::now() {
+                    auto.retry_at = Instant::now() + auto.retry_delay;
+                }
+            }
+            auto.reset_window();
+        }
     }
 }
 
@@ -669,6 +908,9 @@ impl Player {
 
     /// Freeze the playback position and pause queued audio.
     pub fn pause(&mut self) {
+        if let Some(auto) = &mut self.auto {
+            auto.reset_window();
+        }
         self.clock = self.position();
         self.playing_since = None;
         if let Some(audio) = &self.audio {
@@ -888,25 +1130,86 @@ impl Player {
         }
     }
 
+    // A previously slow GPU must sustain real-time playback before taking
+    // over again. Keep audio ticking silently to test normal buffering too.
+    fn verify_recovery(
+        &mut self,
+        policy: AutoDecodeOptions,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool, Error> {
+        self.set_volume(0.)?;
+        self.play();
+        let start = Instant::now();
+        let mut baseline = None;
+        loop {
+            if cancelled() || self.is_finished() {
+                return Ok(false);
+            }
+            drop(self.update()?);
+            let now = Instant::now();
+            if now.duration_since(start) >= policy.warmup {
+                let (at, delivered, skipped) = *baseline.get_or_insert((
+                    now,
+                    self.delivered_video_frames,
+                    self.skipped_video_frames,
+                ));
+                let elapsed = now.duration_since(at);
+                if elapsed >= policy.sample_window {
+                    let frames = self.delivered_video_frames - delivered;
+                    let skips = self.skipped_video_frames - skipped;
+                    let sample = PerformanceSample {
+                        observed_fps: frames as f32 / elapsed.as_secs_f32().max(0.001),
+                        skip_ratio: skips as f32 / (frames + skips).max(1) as f32,
+                    };
+                    let target = policy.target_fps(self.stream_fps(), self.speed);
+                    self.pause();
+                    #[cfg(feature = "tracing")]
+                    tracing::info!(candidate = %self.backend.label, ?sample, target, "Checked live decoder recovery");
+                    return Ok(frames > 0 && !self.eof && sample.meets_target(target));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    fn stream_fps(&self) -> f32 {
+        self.last_decoded_frame
+            .map(|frame| {
+                let micros = frame.duration.as_micros() as f32;
+                if micros > 0.0 {
+                    1_000_000.0 / micros
+                } else {
+                    30.0
+                }
+            })
+            .unwrap_or(30.0)
+    }
+
     fn monitor_auto_decode(&mut self) -> Result<(), Error> {
         let Some(auto) = self.auto.as_ref() else {
             return Ok(());
         };
         if auto.exhausted {
+            if auto.live
+                && Instant::now() >= auto.retry_at
+                && auto.recovery_candidate(Instant::now()).is_none()
+            {
+                self.auto.as_mut().unwrap().restart_ranking();
+            }
             return Ok(());
         }
         let policy = auto.policy;
         let active = self.is_playing() && !self.seeking && !self.eof && !self.is_finished();
         if !active {
             if let Some(auto) = self.auto.as_mut() {
-                auto.window_start = None;
+                auto.reset_window();
             }
             return Ok(());
         }
         let now = Instant::now();
         if now < auto.warmup_until {
             if let Some(auto) = self.auto.as_mut() {
-                auto.window_start = None;
+                auto.reset_window();
             }
             return Ok(());
         }
@@ -933,17 +1236,7 @@ impl Player {
             auto.window_delivered = self.delivered_video_frames;
             auto.window_skipped = self.skipped_video_frames;
         }
-        let stream_fps = self
-            .last_decoded_frame
-            .map(|frame| {
-                let micros = frame.duration.as_micros() as f32;
-                if micros > 0.0 {
-                    1_000_000.0 / micros
-                } else {
-                    30.0
-                }
-            })
-            .unwrap_or(30.0);
+        let stream_fps = self.stream_fps();
         let target_fps = policy.target_fps(stream_fps, self.speed);
         let observed = frames as f32 / elapsed.as_secs_f32().max(0.001);
         let skip_ratio = if frames + skips > 0 {
@@ -951,13 +1244,22 @@ impl Player {
         } else {
             0.0
         };
-        if let Some(auto) = self.auto.as_mut() {
-            auto.record_sample(PerformanceSample {
+        let auto = self.auto.as_mut().expect("auto state exists");
+        // A blocked read or suspended worker measures wall time, not decode throughput.
+        if elapsed > policy.sample_window.saturating_mul(2) || frames + skips == 0 {
+            auto.reset_window();
+            return Ok(());
+        }
+        if auto.observe(
+            PerformanceSample {
                 observed_fps: observed,
                 skip_ratio,
-            });
-        }
-        if observed + 0.5 < target_fps || (skips > 0 && skip_ratio > 0.1) {
+            },
+            target_fps,
+        ) {
+            if auto.live && auto.slow_windows > 3 {
+                return Ok(());
+            }
             #[cfg(feature = "tracing")]
             tracing::warn!(
                 observed_fps = observed,
@@ -967,7 +1269,9 @@ impl Player {
                 current = %self.backend.label,
                 "Automatic decoder performance below target"
             );
-            self.switch_auto_decode()?;
+            if !auto.live {
+                self.switch_auto_decode()?;
+            }
         } else {
             #[cfg(feature = "tracing")]
             tracing::debug!(
@@ -976,7 +1280,7 @@ impl Player {
                 skipped_frames = skips,
                 skip_ratio,
                 current = %self.backend.label,
-                "Automatic decoder performance within target"
+                "Automatic decoder performance sample"
             );
         }
         Ok(())
@@ -1026,7 +1330,7 @@ impl Player {
                     let switches = if let Some(auto) = self.auto.as_mut() {
                         auto.current = next;
                         auto.switches = auto.switches.saturating_add(1);
-                        auto.window_start = None;
+                        auto.reset_window();
                         auto.warmup_until = Instant::now() + auto.policy.warmup;
                         auto.exhausted = false;
                         auto.switches
@@ -1110,7 +1414,7 @@ impl Player {
                     let switches = if let Some(auto) = self.auto.as_mut() {
                         auto.current = next;
                         auto.switches = auto.switches.saturating_add(1);
-                        auto.window_start = None;
+                        auto.reset_window();
                         auto.warmup_until = Instant::now() + auto.policy.warmup;
                         auto.exhausted = false;
                         auto.switches
@@ -1237,7 +1541,7 @@ impl Player {
                     let switches = if let Some(auto) = self.auto.as_mut() {
                         auto.current = best;
                         auto.switches = auto.switches.saturating_add(1);
-                        auto.window_start = None;
+                        auto.reset_window();
                         auto.warmup_until = Instant::now() + auto.policy.warmup;
                         auto.switches
                     } else {
@@ -1319,9 +1623,7 @@ impl Player {
         // the first decoded frame. Verify it before accepting a switch.
         self.prepare_first_frame()?;
 
-        if !did_seek
-            && let Some(frame) = self.decoded.front()
-        {
+        if !did_seek && let Some(frame) = self.decoded.front() {
             let pts = frame.position;
             let volume = self.volume();
             let speed = self.speed;
@@ -1332,8 +1634,8 @@ impl Player {
                 && let Ok(sink) = audio.prepare_sink(volume, speed)
             {
                 audio.install_sink(sink);
-                self.audio_start = pts.as_secs() * 48_000
-                    + u64::from(pts.subsec_micros()) * 48_000 / 1_000_000;
+                self.audio_start =
+                    pts.as_secs() * 48_000 + u64::from(pts.subsec_micros()) * 48_000 / 1_000_000;
                 self.audio_cursor = self.audio_start;
                 if playing {
                     audio.play();
@@ -1591,6 +1893,169 @@ mod tests {
             device_name: None,
             label: key.into(),
         }
+    }
+
+    #[test]
+    fn recovery_backoff_is_bounded_and_skips_unavailable_hardware() {
+        let mut state = AutoDecodeState::new(
+            AutoDecodeOptions::default(),
+            vec![
+                backend("gpu", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
+                backend("cpu", DecodeMethod::Software),
+            ],
+            0,
+        );
+        state.record_sample(PerformanceSample {
+            observed_fps: 10.,
+            skip_ratio: 0.7,
+        });
+        state.current = 1;
+        state.switches = 1;
+        let now = Instant::now();
+        state.retry_at = now + state.retry_delay;
+        assert_eq!(state.recovery_candidate(now), None);
+        assert_eq!(
+            state.recovery_candidate(now + Duration::from_secs(30)),
+            Some(0)
+        );
+        for delay in [60, 120, 240, 300, 300] {
+            let at = state.retry_at;
+            state.defer_retry(at);
+            assert_eq!(state.retry_at - at, Duration::from_secs(delay));
+        }
+        state.mark_candidate_failed(0);
+        assert_eq!(state.recovery_candidate(state.retry_at), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires VAAPI and VIDEO_PLAYER_TEST_FILE with 5 seconds of H.264"]
+    fn live_recovery_verifies_hardware_before_returning_from_software() {
+        let path = std::env::var("VIDEO_PLAYER_TEST_FILE").unwrap();
+        let open = || MediaInput::open(&path);
+        let selection = crate::SelectionOptions {
+            backend: Some(HardwareBackend::Vaapi),
+            readback: false,
+            runtime: Some(AutoDecodeOptions::default()),
+            ..Default::default()
+        };
+        let adapters = devices::enumerate_adapters_sync(selection);
+        let adapter = adapters
+            .iter()
+            .find(|a| a.get_info().device_type == wgpu::DeviceType::IntegratedGpu)
+            .unwrap();
+        let (device, queue) =
+            pollster::block_on(selection.request_render_device(adapter, &Default::default()))
+                .unwrap();
+        let mut hw = selection
+            .select_on_device(
+                open().unwrap(),
+                &device,
+                &queue,
+                PlayerOptions {
+                    audio: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(hw.backend.method.is_hardware());
+        hw.defer_live_switches();
+        hw.play();
+        let state = hw.auto.as_mut().unwrap();
+        for _ in 0..3 {
+            state.observe(
+                PerformanceSample {
+                    observed_fps: 8.,
+                    skip_ratio: 0.8,
+                },
+                50.,
+            );
+        }
+        let mut cpu = hw
+            .live_switch()
+            .unwrap()
+            .prepare(open, || false)
+            .unwrap()
+            .unwrap();
+        drop(hw);
+        assert_eq!(cpu.backend.method, DecodeMethod::Software);
+        cpu.play();
+        assert!(cpu.live_switch().is_none());
+        cpu.auto.as_mut().unwrap().retry_at = Instant::now();
+        let mut plan = cpu.live_switch().unwrap();
+        assert!(plan.kind() == LiveProbeKind::Recovery);
+        plan.state.policy.min_fps = 500.;
+        plan.state.policy.warmup = Duration::ZERO;
+        plan.state.policy.sample_window = Duration::from_millis(200);
+        assert!(plan.prepare(open, || false).unwrap().is_none());
+        let mut recovered = cpu
+            .live_switch()
+            .unwrap()
+            .prepare(open, || false)
+            .unwrap()
+            .unwrap();
+        assert!(recovered.backend.method.is_hardware());
+        assert_eq!(recovered.auto_decode_switches(), 2);
+        assert_eq!(recovered.volume(), cpu.volume());
+        assert!(!recovered.is_playing());
+        recovered.play();
+        assert!(recovered.live_switch().is_none());
+        assert!(recovered.auto.as_ref().unwrap().slow_devices.is_empty());
+    }
+
+    #[test]
+    fn stall_does_not_displace_healthy_hardware() {
+        let mut state = AutoDecodeState::new(
+            AutoDecodeOptions::default(),
+            vec![
+                backend("gpu", DecodeMethod::ZeroCopy(HardwareBackend::Vaapi)),
+                backend("cpu", DecodeMethod::Software),
+            ],
+            0,
+        );
+        let healthy = PerformanceSample {
+            observed_fps: 59.,
+            skip_ratio: 0.,
+        };
+        let stall = PerformanceSample {
+            observed_fps: 2.49,
+            skip_ratio: 0.78,
+        };
+        assert!(!state.observe(healthy, 50.));
+        assert!(!state.observe(stall, 50.));
+        assert!(!state.observe(healthy, 50.));
+        assert!(!state.observe(stall, 50.));
+        assert!(!state.observe(stall, 50.));
+        assert!(state.observe(stall, 50.));
+        assert!(!state.observe(healthy, 50.));
+        assert_eq!(state.slow_windows, 0);
+        assert_eq!(state.samples[0], Some(healthy));
+        state.current = 1;
+        state.record_sample(PerformanceSample {
+            observed_fps: 19.,
+            skip_ratio: 0.55,
+        });
+        assert_eq!(state.ranked_tried_indices(), vec![0, 1]);
+    }
+
+    #[test]
+    fn pause_breaks_consecutive_high_skip_windows() {
+        let mut state = AutoDecodeState::new(
+            AutoDecodeOptions::default(),
+            vec![backend(
+                "gpu",
+                DecodeMethod::ZeroCopy(HardwareBackend::Vaapi),
+            )],
+            0,
+        );
+        let skips = PerformanceSample {
+            observed_fps: 52.,
+            skip_ratio: 0.15,
+        };
+        assert!(!state.observe(skips, 50.));
+        assert!(!state.observe(skips, 50.));
+        state.reset_window();
+        assert!(!state.observe(skips, 50.));
     }
 
     #[test]

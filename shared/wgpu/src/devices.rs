@@ -297,6 +297,7 @@ fn candidates(
     renderer_name: Option<&str>,
 ) -> Vec<DecodeBackend> {
     let mut result = Vec::new();
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut vk_devices = crate::vulkan::enumerate_physical_devices();
 
     #[cfg(windows)]
@@ -320,8 +321,7 @@ fn candidates(
         }
         #[cfg(not(target_os = "linux"))]
         {
-            cfg!(windows)
-                && matches!(backend, HardwareBackend::D3d12 | HardwareBackend::D3d11va)
+            cfg!(windows) && matches!(backend, HardwareBackend::D3d12 | HardwareBackend::D3d11va)
         }
     })
     .into_iter()
@@ -566,7 +566,8 @@ mod tests {
 
     #[test]
     fn groups_candidates_by_device_with_unknown_fallback() {
-        let mut d3d12_zero = DecodeBackend::explicit(DecodeMethod::ZeroCopy(HardwareBackend::D3d12));
+        let mut d3d12_zero =
+            DecodeBackend::explicit(DecodeMethod::ZeroCopy(HardwareBackend::D3d12));
         d3d12_zero.device_name = Some("NVIDIA GeForce RTX 5060".to_owned());
         let candidates = vec![
             d3d12_zero,

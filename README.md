@@ -61,7 +61,9 @@ wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egu
 
 - **渲染目标始终在 GUI 设备上**：输出 RGBA 纹理始终由 GUI 渲染器的 wgpu 设备/队列创建，视图迁移和上层绘制无需处理第二个纹理域。Linux 下运行器优先选择拥有已连接显示输出的 GPU 作为 GUI 设备（通过 `VK_EXT_physical_device_drm` 与 `/sys/class/drm/*/status` 判断），避免把无显示输出的独显当作渲染主设备；无法判断时回退到普通 surface adapter 顺序。
 - **优先同设备零拷贝**：候选顺序是目标（GUI）GPU 零拷贝硬解 → 同 GPU 硬解回读/上传 → 其他 GPU 硬解回读/上传 → FFmpeg 软件解码/上传。目标 GPU 不支持该码流硬解时自动尝试其他显卡或软解。
-- **动态性能回退**：播放期间按 `sample_window` 统计实际交付帧率和跳帧比例，低于 `max(min_fps, 流帧率 × 播放倍速 × min_fps_ratio)` 时切换到下一个候选；不会在同 GPU 的零拷贝/回读之间来回跳，而是换显卡或切到软解。切换会保留播放位置、倍速、音量和音频输出。
+- **动态性能回退**。按 `sample_window` 统计交付帧率和跳帧比例。连续三个有效窗口低于目标帧率或跳帧比例超过 10% 时，才尝试其他 GPU 或软解。暂停、空窗口或超过两倍窗口时长的采样会中断计数。每轮排名保留各路径的最佳有效成绩。
+- **直播后台切换**。应用可在启用运行时切换后调用 `Player::defer_live_switches()`。当 `live_switch()` 返回计划时，在独立线程调用 `LiveSwitch::prepare`，传入重新打开直播流的函数和取消检查。原线程继续播放，若 `live_probe_kind()` 改变则取消计划。候选准备好后，暂停原播放器，在候选所在线程接管播放。若没有可用候选或准备失败，在原播放器调用 `finish_live_probe(plan_kind)`。实际解码错误仍走同步紧急回退。
+- **临时负载恢复**。直播降级 30 秒后，应用通过同一接口静音复测先前较优的硬解，预热并通过完整窗口才切回。失败后按 60、120、240、300 秒退避。探测期间会额外消耗带宽和解码资源，两个直播连接的时间戳可能有偏差。此接口适用于可重复打开的直播源。
 - **设备创建**：如果由应用自行创建 GUI 设备，可用 `selection.request_render_device(&adapter, &descriptor)` 申请带 VAAPI DMA-BUF / 平面视频导入能力的设备以启用同 GPU 零拷贝；已有普通 GUI 设备缺少这些特性时仍会自动回退到同 GPU 硬解回读或软解，不会报错。
 - **观察状态**：`PlaybackInfo` 增加 `skipped_video_frames`、`auto_decode_switches`；`Player::decode_backend_name()` 返回当前后端描述，`Player::is_auto_decode()` 判断是否启用。
 

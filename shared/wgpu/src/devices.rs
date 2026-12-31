@@ -611,8 +611,11 @@ mod tests {
         let bytes = std::fs::read(fixtures.join("vod.mkv")).unwrap();
         server.set_nonblocking(true).unwrap();
         let (stop, done) = std::sync::mpsc::channel::<()>();
+        // 0: initial truncated stream, 1: inject 503 on first reconnect, 2: serve full stream.
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let phase = Arc::new(AtomicU8::new(0));
+        let server_phase = Arc::clone(&phase);
         let server_thread = std::thread::spawn(move || {
-            let mut requests = 0;
             while matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
                 let Ok((mut socket, _)) = server.accept() else {
                     std::thread::sleep(Duration::from_millis(5));
@@ -633,12 +636,14 @@ mod tests {
                         start = value.split('-').next().unwrap().parse::<usize>().unwrap();
                     }
                 }
-                requests += 1;
-                if requests == 2 {
-                    let _=socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                if server_phase
+                    .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
                 }
-                let end = if requests == 1 {
+                let end = if server_phase.load(Ordering::Acquire) == 0 && start < bytes.len() / 2 {
                     bytes.len() / 2
                 } else {
                     bytes.len()
@@ -665,6 +670,7 @@ mod tests {
             assert!(out.error.is_none(), "{:?}", out.error);
             if out.stage == WorkerStage::Reconnecting {
                 reconnecting = true;
+                let _ = phase.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
             }
             if let Some(info) = out.playback {
                 assert_ne!(

@@ -3,10 +3,12 @@ use super::*;
 use crate::{PlaylistSnapshot, Repeat};
 
 /// Actions in the built-in playback menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaAction {
     /// Advance one frame and pause.
     Step,
+    /// Choose an output by name or follow the system default.
+    AudioDevice(Option<String>),
     /// Seek to a zero-based chapter.
     Chapter(usize),
     /// Select a playlist entry.
@@ -143,6 +145,7 @@ impl VideoPlayer {
             .ok_or(Error::Configuration("player is not open"))?;
         match action {
             Step => p.step_forward()?,
+            AudioDevice(name) => p.set_audio_device(name.as_deref())?,
             Chapter(i) => {
                 let time = p
                     .video_info()
@@ -236,6 +239,34 @@ impl VideoPlayer {
         let label = |key| self.localizer.text(key);
         let t = &self.tools;
         let active = p.active_tracks();
+        if active.audio.is_some() {
+            let prefix = label("audio_output");
+            let selected = p.audio_device();
+            entries.push((
+                AudioDevice(None),
+                format!(
+                    "{}{} · {}",
+                    if selected.is_none() { "✓ " } else { "" },
+                    prefix,
+                    label("system_default")
+                ),
+            ));
+            for name in p.audio_devices().iter() {
+                entries.push((
+                    AudioDevice(Some(name.clone())),
+                    format!(
+                        "{}{} · {}",
+                        if selected == Some(name.as_str()) {
+                            "✓ "
+                        } else {
+                            ""
+                        },
+                        prefix,
+                        name
+                    ),
+                ));
+            }
+        }
         if active.seekable {
             if active.video.is_some() && !p.is_seeking() {
                 entries.push((Step, label("step_frame")));

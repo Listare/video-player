@@ -43,3 +43,5 @@ exporting = Exporting…
 screenshot = Save screenshot as PNG
 chapter = Chapter
 playlist = Playlist
+audio_output = Audio output
+system_default = System default

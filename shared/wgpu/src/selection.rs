@@ -117,6 +117,8 @@ pub struct PlayerRequest {
     pub options: PlayerOptions,
     /// Candidate filters and optional runtime monitoring policy.
     pub selection: SelectionOptions,
+    /// Worker recovery, routing and source refresh settings.
+    pub worker: crate::WorkerOptions,
 }
 
 impl PlayerRequest {
@@ -127,12 +129,19 @@ impl PlayerRequest {
             media: InputOptions::default(),
             options: PlayerOptions::default(),
             selection: SelectionOptions::default(),
+            worker: Default::default(),
         }
     }
 
     /// Set FFmpeg input options, such as HTTP headers and timeouts.
     pub fn media(mut self, media: InputOptions) -> Self {
         self.media = media;
+        self
+    }
+
+    /// Configure background playback without changing synchronous selection.
+    pub fn worker(mut self, options: crate::WorkerOptions) -> Self {
+        self.worker = options;
         self
     }
 
@@ -238,6 +247,18 @@ pub struct OpenedPlayer {
 }
 
 impl OpenedPlayer {
+    pub(crate) fn from_selected(
+        player: Player,
+        adapter: wgpu::Adapter,
+        method: DecodeMethod,
+    ) -> Self {
+        Self {
+            player,
+            adapter,
+            method,
+            decode_path: method,
+        }
+    }
     /// Borrow the initialized player.
     pub fn player(&self) -> &Player {
         &self.player
@@ -287,6 +308,9 @@ impl SelectionOptions {
         adapter: &wgpu::Adapter,
         descriptor: &wgpu::DeviceDescriptor<'_>,
     ) -> Result<(wgpu::Device, wgpu::Queue), Error> {
+        let mut timed = descriptor.clone();
+        timed.required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        let descriptor = &timed;
         #[cfg(target_os = "linux")]
         if self.zero_copy
             && let Ok(device) = crate::vulkan::request_vaapi(adapter, descriptor)

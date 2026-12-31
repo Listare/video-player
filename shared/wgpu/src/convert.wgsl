@@ -6,6 +6,7 @@ struct Params {
     // Kr, Kb, and multiplier for the normalized plane representation.
     matrix: vec4<f32>,
     color: vec4<f32>,
+    field: vec4<f32>,
 }
 
 @group(0) @binding(0) var luma: texture_2d<f32>;
@@ -73,9 +74,7 @@ fn display_rgb(rgb: vec3<f32>) -> vec3<f32> {
     return select(12.92 * linear, 1.055 * pow(linear,vec3(1.0/2.4)) - 0.055, linear > vec3(0.0031308));
 }
 
-@fragment
-fn fragment(input: Vertex) -> @location(0) vec4<f32> {
-    let pos = vec2<i32>(params.rect.xy + input.uv * params.rect.zw);
+fn sample_codes(pos:vec2<i32>) -> vec3<f32> {
     let l = textureLoad(luma, pos, 0);
     let c = textureLoad(chroma, pos / 2, 0);
     var codes = vec3(l.r,c.rg) * params.matrix.z;
@@ -83,6 +82,25 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     if params.matrix.w == 2.0 || params.matrix.w == 3.0 {
         let weights = vec2(255.0,65280.0) / select(1.0,64.0,params.matrix.w == 3.0);
         codes = vec3(dot(l.rg,weights),dot(c.rg,weights),dot(c.ba,weights));
+    }
+    return codes;
+}
+
+@fragment
+fn fragment(input: Vertex) -> @location(0) vec4<f32> {
+    let pos = vec2<i32>(params.rect.xy + input.uv * params.rect.zw);
+    var codes:vec3<f32>;
+    // Single-rate bob: preserve the first field and interpolate missing
+    // lines in code space, before transfer conversion or ICC correction.
+    let field=i32(params.field.x);
+    if field != 0 && (pos.y & 1) != field-1 && params.rect.w > 1.0 {
+        let lo=i32(params.rect.y);
+        let hi=lo+i32(params.rect.w)-1;
+        let prev=select(pos.y-1,pos.y+1,pos.y<=lo);
+        let next=select(pos.y+1,pos.y-1,pos.y>=hi);
+        codes=(sample_codes(vec2(pos.x,prev))+sample_codes(vec2(pos.x,next)))*0.5;
+    } else {
+        codes=sample_codes(pos);
     }
     let y = (codes.x - params.levels.x) * params.levels.y;
     let uv = (codes.yz - params.levels.z) * params.levels.w;

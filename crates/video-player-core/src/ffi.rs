@@ -96,6 +96,8 @@ pub struct FrameInfo {
     pub mirrored: i32,
     /// Source mastering and content light levels.
     pub hdr: HdrMetadata,
+    /// 0 progressive, 1 top field first, 2 bottom field first.
+    pub field: i32,
 }
 
 /// HDR10 static metadata. Absent fields are zero.
@@ -119,7 +121,7 @@ pub struct HdrMetadata {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 #[repr(C)]
-/// Linux DRM PRIME image backed by one exported object.
+/// Linux DRM PRIME image backed by up to four exported objects.
 pub struct DmaBufFrame {
     /// Allocation width in pixels.
     pub width: u32,
@@ -130,15 +132,21 @@ pub struct DmaBufFrame {
     /// Number of valid plane offsets and pitches.
     pub plane_count: u32,
     /// Borrowed file descriptor for the backing object.
-    pub fd: c_int,
+    pub fds: [c_int; 4],
     /// Backing object size in bytes.
-    pub size: u64,
+    pub sizes: [u64; 4],
     /// DRM format modifier for the image layout.
     pub modifier: u64,
     /// Byte offset of each plane in the object.
     pub offsets: [u64; 4],
     /// Row stride in bytes for each plane.
     pub pitches: [u64; 4],
+    /// Object index for each memory plane.
+    pub objects: [u32; 4],
+    /// Valid entries in fds and sizes.
+    pub object_count: u32,
+    /// Original VA surface identifier for lifetime checks.
+    pub surface: usize,
 }
 
 #[cfg(windows)]
@@ -215,10 +223,26 @@ pub struct InputCounters {
     pub audio_packet_bytes: u64,
     /// Bytes read by the main I/O context, negative if unavailable.
     pub io_bytes_read: i64,
+    /// Elapsed microseconds in av_read_frame.
+    pub demux_us: u64,
+    /// Elapsed microseconds sending packets and receiving frames.
+    pub decode_us: u64,
+    /// Compressed bytes queued.
+    pub cached_bytes: u64,
 }
 
 unsafe extern "C" {
     pub fn vp_init(log_sink: Option<extern "C" fn(c_int, *const c_char)>) -> c_int;
+    pub fn vp_manifest(
+        source: *const c_char,
+        names: *const *const c_char,
+        values: *const *const c_char,
+        count: usize,
+        cancelled: Option<extern "C" fn(*mut c_void) -> c_int>,
+        opaque: *mut c_void,
+        dst: *mut u8,
+        capacity: i32,
+    ) -> i32;
     pub fn vp_probe(
         out: *mut *mut c_void,
         source: *const c_char,
@@ -275,6 +299,7 @@ unsafe extern "C" {
     pub fn vp_begin_first_frame(decoder: *mut c_void);
     pub fn vp_commit_first_frame(decoder: *mut c_void);
     pub fn vp_has_audio(decoder: *const c_void) -> c_int;
+    pub fn vp_prefetch(decoder: *mut c_void, target: u64);
     pub fn vp_input_counters(decoder: *const c_void, counters: *mut InputCounters);
     pub fn vp_duration(decoder: *const c_void) -> i64;
     pub fn vp_seek(decoder: *mut c_void, position: i64) -> c_int;

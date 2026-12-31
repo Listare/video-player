@@ -67,6 +67,12 @@ pub struct VideoFrameInfo {
 /// Bytes received by the demuxer and recent playback input rates.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct InputStats {
+    /// Cumulative wall time reading and demultiplexing packets.
+    pub demux_time: Duration,
+    /// Cumulative codec send/receive wall time.
+    pub decode_time: Duration,
+    /// Prefetched compressed payload in bytes.
+    pub cached_bytes: u64,
     /// Compressed video packet payload read from the demuxer, excluding decoder retries.
     pub video_packet_bytes: u64,
     /// Compressed payload for the selected audio stream.
@@ -84,6 +90,14 @@ pub struct InputStats {
 /// A snapshot of playback progress, buffering, and decoded output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlaybackInfo {
+    /// Last completed GPU conversion timestamp interval, if supported.
+    pub gpu_conversion: Option<Duration>,
+    /// Output time consumed by the mixer since the last sink reset.
+    pub mixer_position: Option<Duration>,
+    /// CPAL callback-to-playback latency, when supplied by the device.
+    pub audio_latency: Option<Duration>,
+    /// Negotiated output channel count.
+    pub audio_channels: Option<usize>,
     /// Current state of the playback clock.
     pub status: PlaybackStatus,
     /// Elapsed media time at the time of the snapshot.
@@ -168,6 +182,9 @@ impl InputMeter {
             io_bytes_read.and(self.io_rate)
         };
         InputStats {
+            demux_time: Duration::from_micros(counters.demux_us),
+            decode_time: Duration::from_micros(counters.decode_us),
+            cached_bytes: counters.cached_bytes,
             video_packet_bytes: counters.video_packet_bytes,
             audio_packet_bytes: counters.audio_packet_bytes,
             video_bytes_per_second,
@@ -205,6 +222,7 @@ mod tests {
             video_packet_bytes: 1000,
             audio_packet_bytes: 200,
             io_bytes_read: 4400,
+            ..Default::default()
         };
         meter.sample(start + Duration::from_secs(2), counters);
         let stats = meter.stats(start + Duration::from_millis(2200), counters);

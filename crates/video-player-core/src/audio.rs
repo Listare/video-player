@@ -4,14 +4,14 @@ use std::{
     time::Duration,
 };
 
-use rodio::{OutputStreamBuilder, Sink, buffer::SamplesBuffer, mixer::Mixer};
+use rodio::{Sink, Source, buffer::SamplesBuffer, mixer::Mixer};
 
 use crate::{AudioLayout, Error};
 use rodio::cpal::{
     self,
-    traits::{DeviceTrait, HostTrait},
+    traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // CPAL's ALSA backend prefers 44.1 kHz whenever the device accepts it.
 // PipeWire's ALSA bridge accepts multiple rates even on a fixed-rate graph.
@@ -36,15 +36,20 @@ fn pipewire_rate(settings: &str) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 fn query_pipewire_rate() -> Option<u32> {
+    pipewire_rate(&query_settings("pw-metadata", &["-n", "settings", "0"])?)
+}
+
+#[cfg(target_os = "linux")]
+fn query_settings(program: &str, args: &[&str]) -> Option<String> {
     use std::{
         process::{Command, Stdio},
         time::Instant,
     };
 
-    // Query once per shared stream. A stalled or absent daemon must not
+    // Bound each query. A stalled or absent daemon must not
     // prevent playback on standalone ALSA or PulseAudio systems.
-    let mut child = Command::new("pw-metadata")
-        .args(["-n", "settings", "0"])
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -55,7 +60,7 @@ fn query_pipewire_rate() -> Option<u32> {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
                 let output = child.wait_with_output().ok()?;
-                return pipewire_rate(&String::from_utf8_lossy(&output.stdout));
+                return Some(String::from_utf8_lossy(&output.stdout).trim().into());
             }
             Ok(Some(_)) => return None,
             Ok(None) if start.elapsed() < Duration::from_millis(200) => {
@@ -83,50 +88,135 @@ pub fn audio_output_devices() -> Result<Vec<String>, Error> {
     Ok(names)
 }
 
+fn default_route() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = query_settings("pactl", &["get-default-sink"]) {
+        return Some(name);
+    }
+    cpal::default_host().default_output_device()?.name().ok()
+}
+
+struct Output {
+    _stream: cpal::Stream,
+    mixer: Mixer,
+    rate: u32,
+    channels: u16,
+    latency: Arc<AtomicU64>,
+}
+
+// Keep rodio's mixer and sinks, but retain CPAL's callback timestamps, which
+// are otherwise lost when wrapping the stream in rodio::OutputStream.
+fn stream_for<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    lost: Arc<AtomicBool>,
+) -> Result<Output, rodio::StreamError> {
+    let rate = config.sample_rate.0;
+    let channels = config.channels;
+    let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
+    let latency = Arc::new(AtomicU64::new(u64::MAX));
+    let measurement = latency.clone();
+    let stream = device
+        .build_output_stream(
+            &config,
+            move |data: &mut [T], info| {
+                let ts = info.timestamp();
+                if let Some(delay) = ts.playback.duration_since(&ts.callback) {
+                    measurement.store(delay.as_nanos() as u64, Ordering::Relaxed);
+                }
+                for sample in data {
+                    *sample = T::from_sample(source.next().unwrap_or(0.));
+                }
+            },
+            move |_| lost.store(true, Ordering::Release),
+            None,
+        )
+        .map_err(rodio::StreamError::BuildStreamError)?;
+    stream.play().map_err(rodio::StreamError::PlayStreamError)?;
+    Ok(Output {
+        _stream: stream,
+        mixer,
+        rate,
+        channels,
+        latency,
+    })
+}
+
 fn open_output_stream(
     name: Option<&str>,
     layout: AudioLayout,
     lost: Arc<AtomicBool>,
-) -> Result<rodio::OutputStream, rodio::StreamError> {
+) -> Result<Output, rodio::StreamError> {
     let host = cpal::default_host();
-    let callback = move |_error: cpal::StreamError| {
-        lost.store(true, Ordering::Release);
-    };
+    #[cfg(target_os = "linux")]
+    let rate = query_pipewire_rate().unwrap_or(48_000);
+    #[cfg(not(target_os = "linux"))]
+    let rate = 48_000;
     let open = |device: cpal::Device| {
+        let default = device
+            .default_output_config()
+            .map_err(rodio::StreamError::DefaultStreamConfigError)?;
         let preferred: &[u16] = match layout {
-            AudioLayout::Device => &[],
+            AudioLayout::Device => &[default.channels()],
             AudioLayout::Stereo => &[2],
             AudioLayout::Surround51 => &[6, 2],
             AudioLayout::Surround71 => &[8, 6, 2],
         };
-        #[cfg(target_os = "linux")]
-        let rate = query_pipewire_rate().unwrap_or(48_000);
-        #[cfg(not(target_os = "linux"))]
-        let rate = 48_000;
-        if !preferred.is_empty()
-            && let Ok(ranges) = device.supported_output_configs()
-        {
-            let ranges: Vec<_> = ranges.collect();
-            for &channels in preferred {
-                for range in ranges.iter().filter(|r| r.channels() == channels) {
-                    let hz = cpal::SampleRate(rate)
-                        .clamp(range.min_sample_rate(), range.max_sample_rate());
-                    let config = range.with_sample_rate(hz);
-                    if let Ok(stream) = OutputStreamBuilder::from_device(device.clone())?
-                        .with_supported_config(&config)
-                        .with_error_callback(callback.clone())
-                        .open_stream()
-                    {
-                        return Ok(stream);
-                    }
+        let mut choices = vec![];
+        let ranges: Vec<_> = device
+            .supported_output_configs()
+            .into_iter()
+            .flatten()
+            .collect();
+        for &count in preferred {
+            if count == default.channels() {
+                #[cfg(target_os = "linux")]
+                choices.push((default.clone(), rate));
+                choices.push((default.clone(), default.sample_rate().0));
+            }
+            for r in ranges.iter().filter(|r| r.channels() == count) {
+                let hz = cpal::SampleRate(rate).clamp(r.min_sample_rate(), r.max_sample_rate());
+                choices.push((r.with_sample_rate(hz), hz.0));
+            }
+        }
+        if !preferred.contains(&default.channels()) {
+            choices.push((default.clone(), default.sample_rate().0));
+        }
+        for r in ranges {
+            choices.push((r.with_max_sample_rate(), r.max_sample_rate().0));
+        }
+        let mut last = rodio::StreamError::UnsupportedSampleFormat;
+        for (choice, hz) in choices {
+            use cpal::SampleFormat::*;
+            let mut cfg = choice.config();
+            cfg.sample_rate = cpal::SampleRate(hz);
+            // Prefer a short period on ALSA/PipeWire. Retain the backend
+            // default for devices that do not accept a fixed buffer.
+            #[cfg(target_os = "linux")]
+            let periods = [cpal::BufferSize::Fixed(512), cpal::BufferSize::Default];
+            #[cfg(not(target_os = "linux"))]
+            let periods = [cpal::BufferSize::Default];
+            for period in periods {
+                cfg.buffer_size = period;
+                macro_rules! open_format {
+                    ($($fmt:ident => $ty:ty),*) => {
+                        match choice.sample_format() {
+                            $($fmt => stream_for::<$ty>(&device, cfg.clone(), lost.clone()),)*
+                            _ => continue,
+                        }
+                    };
+                }
+                match open_format!(
+                    F32 => f32, F64 => f64,
+                    I8 => i8, I16 => i16, I32 => i32, I64 => i64,
+                    U8 => u8, U16 => u16, U32 => u32, U64 => u64
+                ) {
+                    Ok(output) => return Ok(output),
+                    Err(error) => last = error,
                 }
             }
         }
-        let builder =
-            OutputStreamBuilder::from_device(device)?.with_error_callback(callback.clone());
-        #[cfg(target_os = "linux")]
-        let builder = builder.with_sample_rate(rate);
-        builder.open_stream_or_fallback()
+        Err(last)
     };
     if let Some(name) = name {
         let device = host
@@ -153,6 +243,8 @@ fn open_output_stream(
 // Keep the native stream on its owner thread. Decoder workers only share
 // the mixer and each uses a separate, independently paused sink.
 struct SharedOutput {
+    devices: Mutex<Arc<[String]>>,
+    latency: Arc<AtomicU64>,
     layout: AudioLayout,
     name: Option<String>,
     lost: Arc<AtomicBool>,
@@ -180,26 +272,28 @@ impl SharedOutput {
             .name("video-audio".into())
             .spawn(move || {
                 let lost = Arc::new(AtomicBool::new(false));
-                let mut stream = match open_output_stream(name.as_deref(), layout, lost.clone()) {
+                let stream = match open_output_stream(name.as_deref(), layout, lost.clone()) {
                     Ok(stream) => stream,
                     Err(error) => {
                         let _ = tx.send(Err(Error::Audio(error.to_string())));
                         return;
                     }
                 };
-                stream.log_on_drop(false);
+                let route = default_route();
                 let (released, changes) = mpsc::channel();
                 let output = Arc::new(Self {
                     layout,
                     name,
                     lost,
                     released,
-                    mixer: stream.mixer().clone(),
-                    channels: match stream.config().channel_count() {
+                    latency: stream.latency.clone(),
+                    devices: Mutex::default(),
+                    mixer: stream.mixer.clone(),
+                    channels: match stream.channels {
                         n @ (6 | 8) => n,
                         _ => 2,
                     },
-                    sample_rate: stream.config().sample_rate(),
+                    sample_rate: stream.rate,
                 });
                 #[cfg(feature = "tracing")]
                 tracing::debug!(
@@ -209,16 +303,42 @@ impl SharedOutput {
                 if tx.send(Ok(output.clone())).is_err() {
                     return;
                 }
-                // Wait for a player to close, then allow five seconds for
-                // reconnects. Serialize shutdown with cache lookups.
-                while changes.recv().is_ok() {
-                    while changes.recv_timeout(Duration::from_secs(5)).is_ok() {}
+                let mut idle = None;
+                loop {
+                    if let Ok(devices) = audio_output_devices() {
+                        let mut snapshot = output.devices.lock().unwrap();
+                        let removed = output
+                            .name
+                            .as_ref()
+                            .is_some_and(|n| snapshot.contains(n) && !devices.contains(n));
+                        if removed {
+                            output.lost.store(true, Ordering::Release);
+                        }
+                        if **snapshot != devices {
+                            *snapshot = devices.into();
+                        }
+                    }
+                    if output.name.is_none()
+                        && let (Some(old), Some(now)) = (&route, default_route())
+                        && *old != now
+                    {
+                        output.lost.store(true, Ordering::Release);
+                    }
+                    let _ = changes.recv_timeout(Duration::from_secs(1));
                     let mut cache = OUTPUTS.lock().unwrap();
-                    if Arc::strong_count(&output) == 1 {
+                    if Arc::strong_count(&output) > 1 {
+                        idle = None;
+                        continue;
+                    }
+                    if idle.get_or_insert_with(std::time::Instant::now).elapsed()
+                        >= Duration::from_secs(5)
+                        || output.lost.load(Ordering::Acquire)
+                    {
                         cache.retain(|w| !w.ptr_eq(&Arc::downgrade(&output)));
                         break;
                     }
                 }
+                drop(stream);
             })
             .map_err(|e| Error::Audio(e.to_string()))?;
         let output = rx.recv().map_err(|e| Error::Audio(e.to_string()))??;
@@ -229,6 +349,8 @@ impl SharedOutput {
 
 /// An active audio output sink.
 pub struct AudioOutput {
+    played: Arc<AtomicU64>,
+    queued: AtomicU64,
     sink: Sink,
     output: Arc<SharedOutput>,
 }
@@ -245,6 +367,15 @@ pub struct AudioSink {
 }
 
 impl AudioOutput {
+    /// Latest output enumeration from the stream owner thread.
+    pub fn devices(&self) -> Arc<[String]> {
+        self.output.devices.lock().unwrap().clone()
+    }
+    /// Last callback-to-playback delay reported by CPAL.
+    pub fn latency(&self) -> Option<Duration> {
+        let ns = self.output.latency.load(Ordering::Relaxed);
+        (ns != u64::MAX).then(|| Duration::from_nanos(ns))
+    }
     /// Open the default audio output device and create a paused sink.
     pub fn open(volume: f32) -> Result<Self, Error> {
         Self::open_device(None, volume)
@@ -274,7 +405,12 @@ impl AudioOutput {
         let sink = Sink::connect_new(&output.mixer);
         sink.set_volume(volume);
         sink.pause();
-        Ok(Self { sink, output })
+        Ok(Self {
+            sink,
+            output,
+            played: Default::default(),
+            queued: Default::default(),
+        })
     }
 
     /// Negotiated mixer channels.
@@ -320,23 +456,45 @@ impl AudioOutput {
         self.sink.empty()
     }
 
+    /// Samples pulled from this sink by the mixer, in output time.
+    pub fn mixer_position(&self) -> Duration {
+        Duration::from_secs_f64(
+            self.played.load(Ordering::Relaxed) as f64 / self.sample_rate() as f64,
+        )
+    }
+    fn append(&self, source: impl Source<Item = f32> + Send + 'static, count: usize) {
+        let base = self
+            .queued
+            .fetch_add((count / self.channels()) as u64, Ordering::Relaxed);
+        let played = self.played.clone();
+        let rate = self.sample_rate() as u64;
+        self.sink.append(source.track_position().periodic_access(
+            Duration::from_millis(5),
+            move |s| {
+                played.store(
+                    base + (s.get_pos().as_nanos() * rate as u128 / 1_000_000_000) as u64,
+                    Ordering::Relaxed,
+                );
+            },
+        ));
+    }
+
     /// Append `count` silent samples to the output.
     pub fn append_silence(&self, count: usize) {
-        self.sink.append(rodio::source::Zero::new_samples(
-            self.output.channels,
-            self.sample_rate(),
+        self.append(
+            rodio::source::Zero::new_samples(self.output.channels, self.sample_rate(), count),
             count,
-        ));
+        );
     }
 
     /// Append interleaved samples at the mixer rate.
     pub fn append_samples(&self, samples: Vec<f32>) {
         if !samples.is_empty() {
-            self.sink.append(SamplesBuffer::new(
-                self.output.channels,
-                self.sample_rate(),
-                samples,
-            ));
+            let count = samples.len();
+            self.append(
+                SamplesBuffer::new(self.output.channels, self.sample_rate(), samples),
+                count,
+            );
         }
     }
 
@@ -352,6 +510,8 @@ impl AudioOutput {
     pub fn install_sink(&mut self, replacement: AudioSink) {
         self.sink.stop();
         self.sink = replacement.sink;
+        self.queued = Default::default();
+        self.played = Default::default();
     }
 }
 
@@ -376,6 +536,24 @@ update: id:0 key:'clock.force-rate' value:'0' type:''";
         );
         assert_eq!(pipewire_rate("key:'clock.rate' value:'0'"), None);
         assert_eq!(pipewire_rate(""), None);
+    }
+
+    #[test]
+    #[ignore = "requires a real output"]
+    fn p1_output_loss() {
+        let old = AudioOutput::open(0.).unwrap();
+        old.append_silence(old.sample_rate() as usize * old.channels());
+        old.play();
+        thread::sleep(Duration::from_millis(400));
+        assert!(old.mixer_position() > Duration::from_millis(100));
+        old.output.lost.store(true, Ordering::Release);
+        let new = AudioOutput::open(0.).unwrap();
+        assert!(!Arc::ptr_eq(&old.output, &new.output));
+        assert!(!new.lost());
+        new.append_silence(new.sample_rate() as usize * new.channels());
+        new.play();
+        thread::sleep(Duration::from_millis(400));
+        assert!(new.mixer_position() > Duration::from_millis(100));
     }
 
     #[test]

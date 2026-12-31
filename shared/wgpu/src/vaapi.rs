@@ -78,7 +78,7 @@ fn drm_render_node(
 struct Allocation {
     device: ash::Device,
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    memory: Vec<vk::DeviceMemory>,
     _export: Option<DmaBufExport>,
 }
 
@@ -86,14 +86,16 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_image(self.image, None);
-            if self.memory != vk::DeviceMemory::null() {
-                self.device.free_memory(self.memory, None);
+            for memory in self.memory.drain(..) {
+                self.device.free_memory(memory, None);
             }
         }
     }
 }
 
 pub(crate) struct Frame {
+    #[cfg(test)]
+    pub surface: usize,
     pub texture: wgpu::Texture,
     image: vk::Image,
 }
@@ -132,6 +134,8 @@ impl Frame {
         };
         let size = video::extent(export.frame.width, export.frame.height);
         let (hal_desc, desc) = video::input_descriptors(size, format);
+        #[cfg(test)]
+        let surface = export.frame.surface;
         let allocation = import_memory(&hal, export, native_format)?;
         let image = allocation.image;
         #[cfg(wgpu_27)]
@@ -158,7 +162,12 @@ impl Frame {
                 device.create_texture_from_hal::<Api>(texture, &desc, wgpu::TextureUses::RESOURCE)
             }
         };
-        Ok(Some(Self { texture, image }))
+        Ok(Some(Self {
+            texture,
+            image,
+            #[cfg(test)]
+            surface,
+        }))
     }
 
     pub(crate) fn ownership_barrier(
@@ -242,7 +251,13 @@ fn import_memory(
     let raw = hal.raw_device();
     let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     let usage = vk::ImageUsageFlags::SAMPLED;
-    let flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+    let disjoint = frame.object_count > 1;
+    let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+    let mut required = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    if disjoint {
+        flags |= vk::ImageCreateFlags::DISJOINT;
+        required |= vk::FormatFeatureFlags::DISJOINT;
+    }
     let tiling = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
     let view_formats = if frame.ten_bit != 0 {
         [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM]
@@ -281,7 +296,7 @@ fn import_memory(
             && modifier.drm_format_modifier_plane_count == frame.plane_count
             && modifier
                 .drm_format_modifier_tiling_features
-                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                .contains(required)
     }) {
         return Err(Error::Hardware(
             "Vulkan cannot sample this VA-API DRM modifier",
@@ -362,45 +377,90 @@ fn import_memory(
     let mut allocation = Allocation {
         device: raw.clone(),
         image,
-        memory: vk::DeviceMemory::null(),
+        memory: Vec::new(),
         _export: None,
     };
-    let requirements = unsafe { raw.get_image_memory_requirements(image) };
-    if requirements.size > frame.size {
-        return Err(Error::Hardware(
-            "VA-API DMA-BUF is smaller than the Vulkan image",
-        ));
-    }
-
-    // Vulkan takes ownership only of the duplicated fd and only on success.
-    let fd = unsafe { BorrowedFd::borrow_raw(frame.fd) }
-        .try_clone_to_owned()
-        .map_err(|error| Error::Graphics(format!("duplicating VA-API DMA-BUF: {error}")))?;
     let external_fd = ash::khr::external_memory_fd::Device::new(instance, raw);
-    let mut fd_props = vk::MemoryFdPropertiesKHR::default();
-    unsafe { external_fd.get_memory_fd_properties(handle_type, fd.as_raw_fd(), &mut fd_props) }?;
-    let choices = requirements.memory_type_bits & fd_props.memory_type_bits;
-    if choices == 0 {
+    let aspects = [
+        vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+    ];
+    if disjoint
+        && external_props
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
+    {
         return Err(Error::Hardware(
-            "VA-API DMA-BUF has no compatible Vulkan memory type",
+            "disjoint DMA-BUF requires non-dedicated memory",
         ));
     }
-    let mut import = vk::ImportMemoryFdInfoKHR::default()
-        .handle_type(handle_type)
-        .fd(fd.as_raw_fd());
-    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-    allocation.memory = unsafe {
-        raw.allocate_memory(
-            &vk::MemoryAllocateInfo::default()
-                .allocation_size(frame.size)
-                .memory_type_index(choices.trailing_zeros())
-                .push_next(&mut import)
-                .push_next(&mut dedicated),
-            None,
-        )?
+    // A DRM modifier describes memory planes, not YUV components. Each
+    // plane can refer to a different object, or share one with another plane.
+    let count = if disjoint {
+        frame.plane_count as usize
+    } else {
+        1
     };
-    let _ = fd.into_raw_fd();
-    unsafe { raw.bind_image_memory(image, allocation.memory, 0) }?;
+    let mut plane_bindings = Vec::with_capacity(count);
+    for (i, &aspect) in aspects.iter().take(count).enumerate() {
+        let object = frame.objects[i] as usize;
+        let mut plane = vk::ImagePlaneMemoryRequirementsInfo::default().plane_aspect(aspect);
+        let mut request = vk::ImageMemoryRequirementsInfo2::default().image(image);
+        if disjoint {
+            request = request.push_next(&mut plane);
+        }
+        let mut result = vk::MemoryRequirements2::default();
+        unsafe {
+            raw.get_image_memory_requirements2(&request, &mut result);
+        }
+        let requirements = result.memory_requirements;
+        let size = frame.sizes[object];
+        if requirements.size > size {
+            return Err(Error::Hardware(
+                "VA-API DMA-BUF is smaller than its Vulkan plane",
+            ));
+        }
+        let fd = unsafe { BorrowedFd::borrow_raw(frame.fds[object]) }.try_clone_to_owned()?;
+        let mut props = vk::MemoryFdPropertiesKHR::default();
+        unsafe { external_fd.get_memory_fd_properties(handle_type, fd.as_raw_fd(), &mut props) }?;
+        let choices = requirements.memory_type_bits & props.memory_type_bits;
+        if choices == 0 {
+            return Err(Error::Hardware("no compatible DMA-BUF memory type"));
+        }
+        let mut import = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(handle_type)
+            .fd(fd.as_raw_fd());
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(choices.trailing_zeros())
+            .push_next(&mut import);
+        if !disjoint {
+            alloc = alloc.push_next(&mut dedicated);
+        }
+        let memory = unsafe { raw.allocate_memory(&alloc, None) }?;
+        let _ = fd.into_raw_fd();
+        allocation.memory.push(memory);
+        plane_bindings.push(vk::BindImagePlaneMemoryInfo::default().plane_aspect(aspect));
+    }
+    let bindings: Vec<_> = plane_bindings
+        .iter_mut()
+        .zip(&allocation.memory)
+        .map(|(plane, &memory)| {
+            let bind = vk::BindImageMemoryInfo::default()
+                .image(image)
+                .memory(memory);
+            if disjoint {
+                bind.push_next(plane)
+            } else {
+                bind
+            }
+        })
+        .collect();
+    unsafe { raw.bind_image_memory2(&bindings) }?;
     allocation._export = Some(export);
     Ok(allocation)
 }

@@ -521,15 +521,20 @@ pub(crate) fn request_vaapi(
         .map_err(|error| Error::Graphics(error.to_string()))
 }
 
-struct CommandResources<'a> {
-    device: &'a ash::Device,
+pub(crate) struct CommandResources {
+    device: ash::Device,
+    submitted: bool,
     pool: vk::CommandPool,
     fence: vk::Fence,
 }
 
-impl Drop for CommandResources<'_> {
+impl Drop for CommandResources {
     fn drop(&mut self) {
         unsafe {
+            // Also drain on errors between acquire and release.
+            if self.submitted {
+                let _ = self.device.wait_for_fences(&[self.fence], true, u64::MAX);
+            }
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
         }
@@ -542,7 +547,7 @@ pub(crate) fn transition(
     device: &hal::vulkan::Device,
     frame: &VulkanFrame,
     restore: bool,
-) -> Result<(), Error> {
+) -> Result<CommandResources, Error> {
     let queue = device.raw_queue();
     let family = device.queue_family_index();
     if frame.family != vk::QUEUE_FAMILY_IGNORED && frame.family != family {
@@ -596,7 +601,8 @@ pub(crate) fn transition(
             None,
         )?;
         let mut resources = CommandResources {
-            device: raw,
+            device: raw.clone(),
+            submitted: false,
             pool,
             fence: vk::Fence::null(),
         };
@@ -633,9 +639,13 @@ pub(crate) fn transition(
             submit.wait_semaphore_infos(&sync)
         };
         raw.queue_submit2(queue, &[submit], resources.fence)?;
-        raw.wait_for_fences(&[resources.fence], true, u64::MAX)?;
+        resources.submitted = true;
+        if restore {
+            raw.wait_for_fences(&[resources.fence], true, u64::MAX)?;
+            resources.submitted = false;
+        }
+        Ok(resources)
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]

@@ -1,4 +1,5 @@
 #include <math.h>
+#include <libavutil/time.h>
 #include <libavutil/display.h>
 #include <errno.h>
 #include <limits.h>
@@ -57,6 +58,10 @@ typedef struct {
     ProbePacket *probe_head, *probe_tail, *replay;
     size_t probe_bytes, probe_count;
     int probing;
+    uint64_t demux_us, decode_us, cached_bytes;
+    unsigned cached_count;
+    int cache_error;
+    ProbePacket *cache_head, *cache_tail;
     AVFrame *frame;
     AVFrame *readback;
     AVBufferRef *hardware;
@@ -101,6 +106,7 @@ typedef struct {
     struct {
         uint32_t primaries[3][2], white[2], min_luma, max_luma, max_cll, max_fall;
     } hdr;
+    int field;
 } FrameInfo;
 
 static int codec_supports(const AVCodec *codec, enum AVHWDeviceType type) {
@@ -254,6 +260,14 @@ static void discard_probe_packet(Decoder *decoder) {
 }
 
 static void clear_probe_packets(Decoder *decoder) {
+    while (decoder->cache_head) {
+        ProbePacket *node = decoder->cache_head;
+        decoder->cache_head = node->next;
+        av_packet_free(&node->packet);
+        free(node);
+    }
+    decoder->cache_tail = NULL;
+    decoder->cached_count = decoder->cached_bytes = decoder->cache_error = 0;
     while (decoder->probe_head)
         discard_probe_packet(decoder);
     decoder->replay = NULL;
@@ -326,7 +340,9 @@ void vp_commit_first_frame(Decoder *decoder) {
 }
 
 static int receive_packet(Decoder *decoder, AVPacket *packet) {
+    int64_t start = av_gettime_relative();
     int result = av_read_frame(decoder->input, packet);
+    decoder->demux_us += av_gettime_relative() - start;
     /* Some demuxers translate a broken HTTP read into an ordinary EOF. */
     const AVIOContext *io = decoder->input->pb;
     if (result == AVERROR_EOF && io && io->error < 0 && io->error != AVERROR_EOF)
@@ -343,6 +359,7 @@ static int receive_packet(Decoder *decoder, AVPacket *packet) {
 typedef struct {
     uint64_t video_packet_bytes, audio_packet_bytes;
     int64_t io_bytes_read;
+    uint64_t demux_us, decode_us, cached_bytes;
 } InputCounters;
 
 void vp_input_counters(const Decoder *decoder, InputCounters *out) {
@@ -350,11 +367,50 @@ void vp_input_counters(const Decoder *decoder, InputCounters *out) {
     *out = (InputCounters){
         decoder->video_packet_bytes,
         decoder->audio_packet_bytes,
-        io ? io->bytes_read : -1,
+        io ? io->bytes_read : -1, decoder->demux_us, decoder->decode_us, decoder->cached_bytes,
     };
 }
 
+// One compressed packet per pump, only after first-frame selection. A smaller
+// runtime limit drains existing packets in order. Never discard a partial GOP.
+void vp_prefetch(Decoder *d, uint64_t target) {
+    if (!target || d->eof || d->probing || d->replay || d->cache_error ||
+        d->cached_bytes >= target || d->cached_count >= 4096) return;
+    ProbePacket *node = calloc(1,sizeof(*node));
+    if (!node) return;
+    node->packet = av_packet_alloc();
+    if (!node->packet) { free(node); return; }
+    int ret = receive_packet(d,node->packet);
+    if (ret < 0) {
+        d->cache_error = ret;
+        av_packet_free(&node->packet);
+        free(node);
+        return;
+    }
+    if (d->cache_tail) d->cache_tail->next = node;
+    else d->cache_head = node;
+    d->cache_tail = node;
+    d->cached_count++;
+    d->cached_bytes += node->packet->size;
+}
+
 static int read_packet(Decoder *decoder) {
+    if (decoder->cache_head) {
+        ProbePacket *node = decoder->cache_head;
+        decoder->cache_head = node->next;
+        if (!decoder->cache_head) decoder->cache_tail = NULL;
+        decoder->cached_count--;
+        decoder->cached_bytes -= node->packet->size;
+        av_packet_move_ref(decoder->packet,node->packet);
+        av_packet_free(&node->packet);
+        free(node);
+        return 0;
+    }
+    if (decoder->cache_error) {
+        int error = decoder->cache_error;
+        decoder->cache_error = 0;
+        return error;
+    }
     if (decoder->replay) {
         ProbePacket *node = decoder->replay;
         if (decoder->probing) {
@@ -505,6 +561,32 @@ int vp_overlay(Decoder *d, int external, int64_t pts, int w, int h, uint8_t *pix
 static int supported_subtitle(enum AVCodecID id) {
     return bitmap_codec(id) || id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SUBRIP || id == AV_CODEC_ID_WEBVTT ||
            id == AV_CODEC_ID_MOV_TEXT || id == AV_CODEC_ID_TEXT;
+}
+
+int vp_manifest(const char *source, const char *const *names, const char *const *values,
+                size_t count, int (*cancelled)(void *), void *opaque, uint8_t *dst, int capacity) {
+    AVIOContext *io = NULL;
+    AVIOInterruptCB interrupt = {cancelled, opaque};
+    AVDictionary *options = NULL;
+    int result = av_dict_set(&options, "rw_timeout", "3000000", 0);
+    for (size_t i = 0; i < count && result >= 0; ++i)
+        result = av_dict_set(&options, names[i], values[i], 0);
+    if (result >= 0)
+        result = avio_open2(&io, source, AVIO_FLAG_READ, &interrupt, &options);
+    av_dict_free(&options);
+    if (result < 0)
+        return result;
+    int size = 0;
+    while (size < capacity) {
+        result = avio_read(io, dst + size, capacity - size);
+        if (result <= 0)
+            break;
+        size += result;
+    }
+    avio_closep(&io);
+    if (size == capacity)
+        return AVERROR(EFBIG);
+    return result < 0 && result != AVERROR_EOF ? result : size;
 }
 
 int vp_probe(Decoder **out, const char *source, const char *const *names,
@@ -901,7 +983,9 @@ int vp_next(Decoder *decoder, FrameInfo *info) {
     for (;;) {
         if (decoder->active >= 0) {
             int slot = decoder->active;
+            int64_t start = av_gettime_relative();
             int result = avcodec_receive_frame(decoder->codec[slot], decoder->frame);
+            decoder->decode_us += av_gettime_relative() - start;
             if (result >= 0) {
                 AVFrame *frame = decoder->frame;
                 if (!slot && !!decoder->hardware != !!frame->hw_frames_ctx)
@@ -923,6 +1007,8 @@ int vp_next(Decoder *decoder, FrameInfo *info) {
                     info->sar_den = sar.den;
                     info->rotation = rotation(stream, frame, &info->mirrored);
                     mastering(stream,frame,info);
+                    if (frame->flags & AV_FRAME_FLAG_INTERLACED)
+                        info->field = (frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) ? 1 : 2;
                     if (frame->colorspace == AVCOL_SPC_UNSPECIFIED)
                         info->matrix = stream->codecpar->color_space;
                     if (frame->color_range == AVCOL_RANGE_UNSPECIFIED)
@@ -944,7 +1030,9 @@ int vp_next(Decoder *decoder, FrameInfo *info) {
             int slot = decoder->flush++;
             if (!decoder->codec[slot])
                 continue;
+            int64_t start = av_gettime_relative();
             int result = avcodec_send_packet(decoder->codec[slot], NULL);
+            decoder->decode_us += av_gettime_relative() - start;
             if (result < 0 && result != AVERROR_EOF)
                 return video_decode_error(decoder, slot, result);
             decoder->active = slot;
@@ -969,8 +1057,11 @@ int vp_next(Decoder *decoder, FrameInfo *info) {
             continue;
         }
         int slot = index == decoder->stream[0] ? 0 : index == decoder->stream[1] ? 1 : -1;
-        if (slot >= 0)
+        if (slot >= 0) {
+            int64_t start = av_gettime_relative();
             result = avcodec_send_packet(decoder->codec[slot], decoder->packet);
+            decoder->decode_us += av_gettime_relative() - start;
+        }
         av_packet_unref(decoder->packet);
         if (result < 0)
             return video_decode_error(decoder, slot, result);
@@ -1019,8 +1110,10 @@ void vp_vulkan_release(Decoder *decoder, uint64_t value) {
 #ifdef __linux__
 typedef struct {
     uint32_t width, height, ten_bit, plane_count;
-    int fd;
-    uint64_t size, modifier, offsets[4], pitches[4];
+    int fds[4];
+    uint64_t sizes[4], modifier, offsets[4], pitches[4];
+    uint32_t objects[4], object_count;
+    uintptr_t surface;
 } DmaBufFrame;
 
 #define VP_FOURCC(a, b, c, d) ((uint32_t)MKTAG(a, b, c, d))
@@ -1044,7 +1137,7 @@ AVFrame *vp_dma_buf_export(const Decoder *decoder, DmaBufFrame *out) {
          av_hwframe_map(mapped, source, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT)) < 0)
         goto fail;
     const AVDRMFrameDescriptor *drm = (void *)mapped->data[0];
-    if (!drm || drm->nb_objects != 1 || drm->objects[0].fd < 0)
+    if (!drm || drm->nb_objects < 1 || drm->nb_objects > 4)
         goto fail;
     if (drm->nb_layers == 1) {
         if (drm->layers[0].format != (ten_bit ? VP_FOURCC('P','0','1','0') : VP_FOURCC('N','V','1','2')))
@@ -1056,8 +1149,14 @@ AVFrame *vp_dma_buf_export(const Decoder *decoder, DmaBufFrame *out) {
     } else {
         goto fail;
     }
-    *out = (DmaBufFrame){frames->width, frames->height, ten_bit, 0,
-        drm->objects[0].fd, drm->objects[0].size, drm->objects[0].format_modifier, {0}, {0}};
+    *out = (DmaBufFrame){.width=frames->width, .height=frames->height, .ten_bit=ten_bit,
+        .surface=(uintptr_t)source->data[3], .modifier=drm->objects[0].format_modifier, .object_count=drm->nb_objects};
+    for (int i=0; i<drm->nb_objects; ++i) {
+        if (drm->objects[i].fd < 0 || drm->objects[i].format_modifier != out->modifier)
+            goto fail;
+        out->fds[i] = drm->objects[i].fd;
+        out->sizes[i] = drm->objects[i].size;
+    }
     // Put the Y and UV planes first, followed by any modifier-specific planes.
     for (int plane = 0; plane < 4; plane++) {
         for (int layer = 0; layer < drm->nb_layers; layer++) {
@@ -1066,9 +1165,10 @@ AVFrame *vp_dma_buf_export(const Decoder *decoder, DmaBufFrame *out) {
             if (plane >= drm->layers[layer].nb_planes)
                 continue;
             const AVDRMPlaneDescriptor *layout = &drm->layers[layer].planes[plane];
-            if (out->plane_count == 4 || layout->object_index != 0 || layout->offset < 0 ||
-                layout->pitch <= 0 || (uint64_t)layout->offset >= out->size)
+            if (out->plane_count == 4 || (unsigned)layout->object_index >= out->object_count || layout->offset < 0 ||
+                layout->pitch <= 0 || (uint64_t)layout->offset >= out->sizes[layout->object_index])
                 goto fail;
+            out->objects[out->plane_count] = layout->object_index;
             out->offsets[out->plane_count] = layout->offset;
             out->pitches[out->plane_count++] = layout->pitch;
         }

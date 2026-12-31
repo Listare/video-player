@@ -43,3 +43,5 @@ exporting = 正在导出…
 screenshot = 保存 PNG 截图
 chapter = 章节
 playlist = 播放列表
+audio_output = 音频输出
+system_default = 系统默认

@@ -21,6 +21,7 @@ pub struct Remote {
     overlay: Option<Arc<VideoFrame>>,
     held: Option<VideoFrame>,
     audio_device: Option<Arc<str>>,
+    audio_devices: Arc<[String]>,
     audio_error: Option<Error>,
     stage: WorkerStage,
     info: PlaybackInfo,
@@ -69,6 +70,7 @@ impl Remote {
         let out = self.worker.poll();
         self.stage = out.stage;
         self.audio_device = out.audio_device;
+        self.audio_devices = out.audio_devices;
         if out.audio_device_error.is_some() {
             self.audio_error = out.audio_device_error;
         }
@@ -154,6 +156,7 @@ impl Session {
             overlay: None,
             held: None,
             audio_device: None,
+            audio_devices: Default::default(),
             audio_error: None,
             stage: WorkerStage::Probing,
             playing: false,
@@ -162,6 +165,10 @@ impl Session {
             pending: VecDeque::new(),
             track_result: None,
             info: PlaybackInfo {
+                audio_channels: None,
+                gpu_conversion: None,
+                mixer_position: None,
+                audio_latency: None,
                 status: PlaybackStatus::Buffering,
                 position: Duration::ZERO,
                 duration: None,
@@ -279,6 +286,12 @@ impl Session {
                 r.enqueue(PlaybackCommand::AudioDevice(name.map(Arc::from)));
                 Ok(())
             }
+        }
+    }
+    pub fn audio_devices(&self) -> Arc<[String]> {
+        match self {
+            Self::Local(p) => p.audio_devices(),
+            Self::Remote(r) => r.audio_devices.clone(),
         }
     }
     pub fn audio_device(&self) -> Option<&str> {

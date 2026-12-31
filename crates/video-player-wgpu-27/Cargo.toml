@@ -10,6 +10,7 @@ name = "video_player_wgpu_27"
 path = "src/lib.rs"
 
 [features]
+worker-adapters = ["dep:pollster"]
 default = ["audio"]
 audio = ["video-player-core/audio"]
 tracing = ["video-player-core/tracing", "dep:tracing"]
@@ -18,6 +19,7 @@ tracing = ["video-player-core/tracing", "dep:tracing"]
 pollster.workspace = true
 
 [dependencies]
+pollster = { workspace = true, optional = true }
 png = "0.18"
 video-player-core = { default-features = false, path = "../video-player-core" }
 thiserror = "2"

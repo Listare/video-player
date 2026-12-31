@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ash::vk::{self, Handle};
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::hal::vulkan::Api;
 
 use video_player_core::backend::VulkanFrame;
@@ -9,7 +10,7 @@ use video_player_core::{DecodeMethod, Decoder, Error, FrameInfo};
 use crate::vulkan;
 
 use video_player_core::VideoOutput;
-const PARAMS_SIZE: u64 = 64;
+const PARAMS_SIZE: u64 = 80;
 const P010_FEATURES: wgpu::Features =
     wgpu::Features::TEXTURE_FORMAT_P010.union(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
 
@@ -67,7 +68,81 @@ impl Recycler {
     }
 }
 
+// Only one timestamp readback is pending. Subsequent frames never wait
+// for a measurement and the callback doesn't borrow the renderer.
+struct Timer {
+    query: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    pending: Arc<std::sync::atomic::AtomicBool>,
+    ns: Arc<AtomicU64>,
+    period: f32,
+}
+impl Timer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("conversion timestamps"),
+                size: 16,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Some(Self {
+            query: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            read: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            pending: Default::default(),
+            ns: Default::default(),
+            period: queue.get_timestamp_period(),
+        })
+    }
+    fn finish(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.resolve_query_set(&self.query, 0..2, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
+        let (read, pending, ns, period) = (
+            self.read.clone(),
+            self.pending.clone(),
+            self.ns.clone(),
+            self.period,
+        );
+        encoder.map_buffer_on_submit(&self.read, wgpu::MapMode::Read, .., move |result| {
+            if result.is_ok() {
+                let view = read.slice(..).get_mapped_range();
+                #[cfg(wgpu_27)]
+                let view = Some(view);
+                #[cfg(wgpu_30)]
+                let view = view.ok();
+                if let Some(bytes) = view {
+                    let begin = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+                    let end = u64::from_ne_bytes(bytes[8..].try_into().unwrap());
+                    ns.store(
+                        (end.saturating_sub(begin) as f64 * period as f64) as u64,
+                        Ordering::Relaxed,
+                    );
+                    drop(bytes);
+                }
+                read.unmap();
+            }
+            pending.store(false, Ordering::Release);
+        });
+    }
+}
+
 pub(crate) struct Renderer {
+    timer: Option<Timer>,
+    #[cfg(all(test, target_os = "linux"))]
+    surfaces: Vec<(usize, Arc<std::sync::atomic::AtomicBool>)>,
+    #[cfg(target_os = "linux")]
+    pending:
+        std::collections::VecDeque<(wgpu::SubmissionIndex, Arc<std::sync::atomic::AtomicBool>)>,
     output: VideoOutput,
     format: wgpu::TextureFormat,
     lut: wgpu::TextureView,
@@ -121,6 +196,11 @@ impl Renderer {
             );
         }
         Self {
+            timer: Timer::new(device, queue),
+            #[cfg(target_os = "linux")]
+            pending: Default::default(),
+            #[cfg(all(test, target_os = "linux"))]
+            surfaces: vec![],
             output,
             format: if output == VideoOutput::Sdr8 {
                 wgpu::TextureFormat::Rgba8Unorm
@@ -148,6 +228,17 @@ impl Renderer {
         }
     }
 
+    pub fn conversion_time(&self) -> Option<std::time::Duration> {
+        let ns = self.timer.as_ref()?.ns.load(Ordering::Relaxed);
+        (ns != 0).then(|| std::time::Duration::from_nanos(ns))
+    }
+    pub fn set_capacity(&mut self, frames: usize) {
+        // Old frames keep the previous pool alive until their final draw.
+        self.recycler = Arc::new(Recycler {
+            capacity: frames.saturating_add(2),
+            entries: Default::default(),
+        });
+    }
     pub fn recycler(&self) -> Arc<Recycler> {
         Arc::clone(&self.recycler)
     }
@@ -191,7 +282,38 @@ impl Renderer {
                         .encode_conversion(info, &frame.texture, 0, &target)
                         .finish();
                     let release = frame.ownership_barrier(&self.device, false)?;
-                    self.submit_and_wait([acquire, convert, release])?;
+                    // Keep a native reference independent of wgpu's view cache
+                    // until the release barrier has actually executed.
+                    let held = decoder.retain_frame()?;
+                    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    #[cfg(test)]
+                    {
+                        self.surfaces
+                            .retain(|(_, flag)| !flag.load(Ordering::Acquire));
+                        assert!(
+                            !self.surfaces.iter().any(|(id, _)| *id == frame.surface),
+                            "VA surface reused before GPU completion"
+                        );
+                        self.surfaces.push((frame.surface, done.clone()));
+                    }
+                    let retired = done.clone();
+                    let index = self.queue.submit([acquire, convert, release]);
+                    self.queue.on_submitted_work_done(move || {
+                        retired.store(true, Ordering::Release);
+                        unsafe { Decoder::free_frame(held) };
+                    });
+                    self.pending.push_back((index, done));
+                    self.pending
+                        .retain(|(_, done)| !done.load(Ordering::Acquire));
+                    if self.pending.len() >= 3 {
+                        let (index, _) = self.pending.pop_front().unwrap();
+                        self.device
+                            .poll(wgpu::PollType::Wait {
+                                submission_index: Some(index),
+                                timeout: None,
+                            })
+                            .map_err(|e| Error::Graphics(e.to_string()))?;
+                    }
                     return Ok((target, method));
                 }
                 Err(error) => return Err(error),
@@ -250,6 +372,21 @@ impl Renderer {
             width: visible.width as i32,
             height: visible.height as i32,
         })?;
+        if info.field != 0 && visible.height > 1 {
+            let row = padded_stride as usize;
+            for y in ((info.field % 2) as usize..visible.height as usize).step_by(2) {
+                let a = if y == 0 { 1 } else { y - 1 };
+                let b = if y + 1 == visible.height as usize {
+                    y - 1
+                } else {
+                    y + 1
+                };
+                for x in 0..stride as usize {
+                    self.rgba[y * row + x] =
+                        self.rgba[a * row + x].midpoint(self.rgba[b * row + x]);
+                }
+            }
+        }
         self.queue.write_texture(
             target.as_image_copy(),
             &self.rgba,
@@ -347,10 +484,9 @@ impl Renderer {
             .ok_or(Error::Hardware("wgpu Vulkan device is unavailable"))?;
         let config = Arc::clone(config);
         let retained = decoder.retain_frame()?;
-        if let Err(error) = vulkan::transition(&hal, frame, false) {
-            unsafe { Decoder::free_frame(retained) };
-            return Err(error);
-        }
+        // Same queue ordering makes an intermediate CPU fence unnecessary.
+        let _acquire = vulkan::transition(&hal, frame, false)
+            .inspect_err(|_| unsafe { Decoder::free_frame(retained) })?;
         let retain = move || {
             unsafe { Decoder::free_frame(retained) };
             drop(config);
@@ -542,8 +678,17 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let timer = self
+            .timer
+            .as_ref()
+            .filter(|t| !t.pending.swap(true, Ordering::AcqRel));
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                timestamp_writes: timer.map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.query,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -558,6 +703,9 @@ impl Renderer {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if let Some(t) = timer {
+            t.finish(&mut encoder);
         }
         encoder
     }
@@ -682,7 +830,7 @@ fn conversion_params(
             1.0 / (224.0 * code_scale),
         ]
     };
-    let values: [f32; 16] = [
+    let values: [f32; 20] = [
         info.crop_left as f32,
         info.crop_top as f32,
         width as f32,
@@ -699,6 +847,10 @@ fn conversion_params(
         info.transfer as f32,
         (output == VideoOutput::Passthrough10) as u8 as f32,
         calibrated as u8 as f32,
+        info.field as f32,
+        0.,
+        0.,
+        0.,
     ];
     values.into_iter().flat_map(f32::to_ne_bytes).collect()
 }

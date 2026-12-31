@@ -1,4 +1,6 @@
 //! Keep the decoder and its native handles on a single owner thread.
+#[path = "hls.rs"]
+pub(crate) mod hls;
 #[path = "reconnect.rs"]
 pub(crate) mod reconnect;
 #[path = "session.rs"]
@@ -35,6 +37,12 @@ pub enum PlaybackCommand {
     AudioDevice(Option<Arc<str>>),
     /// Change an audio, video or subtitle track on the worker thread.
     SelectTrack(Track),
+    /// Adjust decode and compressed cache targets.
+    Buffer(crate::BufferPolicy),
+    /// Change the HLS bandwidth ceiling in bits/s and reselect a variant.
+    HlsBitrate(Option<u64>),
+    /// Reopen at a delay from the live edge, clamped to the DVR window.
+    LiveDelay(Duration),
     /// Set the repeat interval.
     Repeat(Repeat),
 }
@@ -42,6 +50,9 @@ pub enum PlaybackCommand {
 impl PlaybackCommand {
     fn apply(self, player: &mut Player) -> Result<(), Error> {
         match self {
+            Self::HlsBitrate(_) | Self::LiveDelay(_) => {
+                return Err(Error::Configuration("HLS management is disabled"));
+            }
             Self::Play => player.play(),
             Self::Pause => player.pause(),
             Self::Seek(time) => player.seek(time)?,
@@ -50,6 +61,7 @@ impl PlaybackCommand {
             Self::AudioDevice(ref name) => player.set_audio_device(name.as_deref())?,
             Self::Volume(volume) => player.set_volume(volume)?,
             Self::SelectTrack(track) => player.select_track(track)?,
+            Self::Buffer(policy) => player.set_buffer_policy(policy)?,
             Self::Repeat(repeat) => player.set_repeat(repeat)?,
         }
         Ok(())
@@ -73,6 +85,10 @@ pub enum WorkerStage {
 
 /// Latest playback state. Frames and errors are consumed by polling.
 pub struct WorkerUpdate {
+    /// Latest HLS bandwidth and DVR window, when enabled.
+    pub hls: Option<crate::HlsStatus>,
+    /// Selected presentation adapter, device and queue when choosing across adapters.
+    pub graphics: Option<Arc<(wgpu::Adapter, wgpu::Device, wgpu::Queue)>>,
     /// Current stage.
     pub stage: WorkerStage,
     /// Stream and track metadata once probing succeeds.
@@ -87,6 +103,10 @@ pub struct WorkerUpdate {
     pub subtitle: Option<Arc<str>>,
     /// Premultiplied raster overlay for styled and bitmap captions.
     pub overlay: Option<Arc<VideoFrame>>,
+    /// Last decision taken by the active decoder.
+    pub recovery: Option<crate::RecoveryAction>,
+    /// Effective buffering targets.
+    pub buffers: Option<crate::BufferPolicy>,
     /// Number of commands reflected in this snapshot, including rejected commands.
     pub processed: u64,
     /// Reconnect attempts since starting this item.
@@ -97,6 +117,8 @@ pub struct WorkerUpdate {
     pub track_result: Option<(Track, Result<(), Error>)>,
     /// Requested output name, absent for the system default or no audio.
     pub audio_device: Option<Arc<str>>,
+    /// Available outputs from the audio monitor.
+    pub audio_devices: Arc<[String]>,
     /// Most recent failure to change outputs. The old output is retained.
     pub audio_device_error: Option<Error>,
     /// Latest command or playback error.
@@ -123,9 +145,30 @@ impl PlaybackWorker {
     }
 
     fn start_at(
-        mut request: PlayerRequest,
+        request: PlayerRequest,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        position: Duration,
+    ) -> Result<Self, Error> {
+        Self::spawn(request, Some((device.clone(), queue.clone())), position)
+    }
+
+    /// Choose the presentation device on the worker. Use WorkerUpdate.graphics
+    /// to bind the UI to the chosen device before drawing the first texture.
+    #[cfg(feature = "worker-adapters")]
+    pub fn start_on_adapters(
+        mut request: PlayerRequest,
+        adapters: Vec<wgpu::Adapter>,
+    ) -> Result<Self, Error> {
+        if adapters.is_empty() {
+            return Err(Error::Configuration("no presentation adapters"));
+        }
+        request.worker.adapters = adapters;
+        Self::spawn(request, None, Duration::ZERO)
+    }
+    fn spawn(
+        mut request: PlayerRequest,
+        graphics: Option<(wgpu::Device, wgpu::Queue)>,
         position: Duration,
     ) -> Result<Self, Error> {
         let token = request
@@ -135,6 +178,8 @@ impl PlaybackWorker {
             .clone();
         let (commands, rx) = mpsc::sync_channel(32);
         let state = Arc::new(Mutex::new(WorkerUpdate {
+            hls: None,
+            graphics: None,
             stage: WorkerStage::Probing,
             video: None,
             tracks: None,
@@ -142,11 +187,14 @@ impl PlaybackWorker {
             frame: None,
             subtitle: None,
             overlay: None,
+            recovery: None,
+            buffers: None,
             processed: 0,
             reconnects: 0,
             playing: false,
             track_result: None,
             audio_device: None,
+            audio_devices: Default::default(),
             audio_device_error: None,
             error: None,
         }));
@@ -155,50 +203,29 @@ impl PlaybackWorker {
             state: state.clone(),
             token: token.clone(),
         };
-        let (device, queue) = (device.clone(), queue.clone());
+
         std::thread::Builder::new()
             .name("video-playback".into())
             .spawn(move || {
                 let run = || -> Result<(), Error> {
-                    let input = MediaInput::open_with_options(&request.source, &request.media)?;
-                    if token.is_cancelled() {
-                        return Ok(());
-                    }
-                    {
-                        let mut out = state.lock().unwrap();
-                        out.stage = WorkerStage::Preparing;
-                        out.video = Some(Arc::new(input.video().clone()));
-                    }
-                    let mut player = request.selection.select_on_device(
-                        input,
-                        &device,
-                        &queue,
-                        request.options,
-                    )?;
-                    // Apply bookmarks before publishing any state, so an early
-                    // poll cannot overwrite them with the opening frame.
+                    let mut recovery = reconnect::Recovery::new(request, graphics, &state, &token);
+                    let mut player = recovery.open()?;
                     if !position.is_zero() {
                         player.seek(position)?;
                     }
-                    let mut recovery = reconnect::Recovery {
-                        request: &request,
-                        device: &device,
-                        queue: &queue,
-                        state: &state,
-                        token: &token,
-                        attempts: 0,
-                    };
                     let mut pending: Option<PlaybackCommand> = None;
                     while !token.is_cancelled() {
                         let applied = pending.take().map(|command| {
-                            let result = command.clone().apply(&mut player);
+                            let result = recovery.apply(command.clone(), &mut player);
                             if result.is_ok() && player.is_seeking() {
                                 let stale = state.lock().unwrap().frame.take();
                                 drop(stale);
                             }
                             (command, result)
                         });
-                        let frame = recovery.update(&mut player)?;
+                        let frame = recovery.update(&mut player).inspect_err(|_| {
+                            state.lock().unwrap().recovery = player.last_recovery();
+                        })?;
                         if player.is_finished() {
                             player.pause();
                         }
@@ -211,6 +238,7 @@ impl PlaybackWorker {
                         let old = {
                             let mut out = state.lock().unwrap();
                             out.stage = WorkerStage::Ready;
+                            out.hls = recovery.status(info.position);
                             out.playing = player.is_playing();
                             if let Some((command, result)) = applied {
                                 out.processed += 1;
@@ -234,7 +262,10 @@ impl PlaybackWorker {
                             if out.audio_device.as_deref() != player.audio_device() {
                                 out.audio_device = player.audio_device().map(Arc::from);
                             }
+                            out.audio_devices = player.audio_devices();
                             out.tracks = Some(tracks);
+                            out.recovery = player.last_recovery();
+                            out.buffers = Some(player.buffer_policy());
                             out.playback = Some(info);
                             out.subtitle = subtitle;
                             out.overlay = overlay;
@@ -277,6 +308,8 @@ impl PlaybackWorker {
     pub fn poll(&self) -> WorkerUpdate {
         let mut out = self.state.lock().unwrap();
         WorkerUpdate {
+            hls: out.hls,
+            graphics: out.graphics.clone(),
             stage: out.stage,
             video: out.video.clone(),
             playback: out.playback,
@@ -284,11 +317,14 @@ impl PlaybackWorker {
             frame: out.frame.take(),
             subtitle: out.subtitle.clone(),
             overlay: out.overlay.clone(),
+            recovery: out.recovery,
+            buffers: out.buffers,
             processed: out.processed,
             reconnects: out.reconnects,
             playing: out.playing,
             track_result: out.track_result.take(),
             audio_device: out.audio_device.clone(),
+            audio_devices: out.audio_devices.clone(),
             audio_device_error: out.audio_device_error.take(),
             error: out.error.take(),
         }
@@ -459,3 +495,7 @@ mod tests {
         assert_traits::<PlaybackWorker>();
     }
 }
+
+#[cfg(all(test, feature = "worker-adapters"))]
+#[path = "p1_tests.rs"]
+mod p1_tests;

@@ -19,6 +19,7 @@ resolver = "3"
 pollster = "0.4"
 
 [features]
+worker-adapters = ["video-player-wgpu-27?/worker-adapters", "video-player-wgpu-30?/worker-adapters"]
 serde = ["video-player-core?/serde"]
 ass = ["video-player-core?/ass"]
 icc = ["video-player-core?/icc"]

@@ -113,7 +113,7 @@ impl Decoder {
         let pairs = option_pairs(options)?;
         let names: Vec<*const c_char> = pairs.iter().map(|(name, _)| name.as_ptr()).collect();
         let values: Vec<*const c_char> = pairs.iter().map(|(_, value)| value.as_ptr()).collect();
-        static FFMPEG_INIT: OnceLock<i32> = OnceLock::new();
+
         ffmpeg(*FFMPEG_INIT.get_or_init(|| unsafe { ffi::vp_init(ffmpeg_log::SINK) }))?;
 
         let index = |stream: Option<u32>| {
@@ -303,6 +303,10 @@ impl Decoder {
         counters
     }
 
+    /// Read one compressed packet toward the requested queue size. May block on I/O.
+    pub fn prefetch(&mut self, target: u64) {
+        unsafe { ffi::vp_prefetch(self.pointer(), target) }
+    }
     /// Whether [Self::start] opened an audio decoder for this input.
     pub fn has_audio(&self) -> bool {
         unsafe { ffi::vp_has_audio(self.pointer()) != 0 }
@@ -734,6 +738,41 @@ impl Drop for DmaBufExport {
     }
 }
 
+static FFMPEG_INIT: OnceLock<i32> = OnceLock::new();
+
+/// Fetch a bounded UTF-8 HLS playlist using the same HTTP options and
+/// cancellation token as the demuxer.
+pub fn read_hls_manifest(source: &Path, options: &InputOptions) -> Result<String, Error> {
+    let token = &options.cancellation;
+    let source = media_source(source)?;
+    let pairs = option_pairs(options)?;
+    let names: Vec<*const c_char> = pairs.iter().map(|(name, _)| name.as_ptr()).collect();
+    let values: Vec<*const c_char> = pairs.iter().map(|(_, value)| value.as_ptr()).collect();
+
+    ffmpeg(*FFMPEG_INIT.get_or_init(|| unsafe { ffi::vp_init(ffmpeg_log::SINK) }))?;
+
+    let mut data = vec![0; 2 * 1024 * 1024 + 1];
+    // SAFETY: the synchronous read borrows all strings and the cancellation
+    // flag until AVIO is closed. The output capacity fits in an i32.
+    let n = ffmpeg(unsafe {
+        ffi::vp_manifest(
+            source.as_ptr(),
+            names.as_ptr(),
+            values.as_ptr(),
+            pairs.len(),
+            token
+                .as_ref()
+                .map(|_| cancelled as extern "C" fn(*mut c_void) -> i32),
+            token.as_ref().map_or(ptr::null_mut(), |t| {
+                std::sync::Arc::as_ptr(&t.0).cast_mut().cast()
+            }),
+            data.as_mut_ptr(),
+            data.len() as i32,
+        )
+    })?;
+    data.truncate(n as usize);
+    String::from_utf8(data).map_err(|_| Error::Configuration("invalid HLS playlist encoding"))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

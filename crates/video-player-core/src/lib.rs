@@ -28,7 +28,7 @@ mod playback;
 
 pub use audio::audio_output_devices;
 pub use config::{AudioLayout, DisplayProfile, HardwareBackend, PlayerOptions, VideoOutput};
-pub use decoder::{DecodeDevice, Decoder, FrameEvent, VideoTarget};
+pub use decoder::{DecodeDevice, Decoder, FrameEvent, VideoTarget, read_hls_manifest};
 pub use error::{Error, FfmpegErrorKind, HookError, HookErrorKind, HttpErrorKind};
 pub use media::{
     ActiveTracks, CancellationToken, Chapter, DecodeCapabilities, DecodeMethod, InputOptions,

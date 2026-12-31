@@ -4,7 +4,7 @@ Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`li
 
 根 crate 声明 Rust 1.95 为最低版本，与 egui 依赖一致。目前支持 x86-64 Linux 和 Windows。macOS 和 ARM Linux 暂不支持。
 
-选择同一输出名称和声道偏好的播放器和后台候选共享输出流，各自使用独立的音频队列。最后一个播放器关闭后保留输出流 5 秒，便于切换或重连。Linux 打开输出流时通过可选的 `pw-metadata` 查询 PipeWire 时钟，优先使用非零的 `clock.force-rate`，其次使用 `clock.rate`。查询失败时先尝试 48 kHz，设备不接受时回退到 rodio 默认配置。正常倍速下 FFmpeg 直接转换到 rodio 协商的输出采样率。独立使用 core 时可通过 `Decoder::audio_at_rate` 指定采样率，原有 `Decoder::audio` 仍输出 48 kHz。
+选择同一输出名称和声道偏好的播放器和后台候选共享输出流，各自使用独立的音频队列。最后一个播放器关闭后保留输出流 5 秒，便于切换或重连。Linux 打开输出流时通过可选的 `pw-metadata` 查询 PipeWire 时钟，优先使用非零的 `clock.force-rate`，其次使用 `clock.rate`。查询失败时先尝试 48 kHz，设备不接受时回退到 CPAL 支持的配置。正常倍速下 FFmpeg 直接转换到 rodio 协商的输出采样率。独立使用 core 时可通过 `Decoder::audio_at_rate` 指定采样率，原有 `Decoder::audio` 仍输出 48 kHz。
 
 ## 工作区结构
 
@@ -32,6 +32,7 @@ Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`li
 | `wgpu-30` | `video-player-wgpu-30`，重导出为 `video_player::wgpu30` |
 | `egui` | `video-player-egui`（同时启用 `wgpu-30`），重导出为 `video_player::egui` |
 | `iced` | `video-player-iced`（同时启用 `wgpu-27`），重导出为 `video_player::iced` |
+| `worker-adapters` | 为已启用的 wgpu 版本提供 `PlaybackWorker::start_on_adapters` |
 | `runner` | 为已启用的 `egui` 或 `iced` 启用内置独立窗口运行器（egui 使用 winit/egui-wgpu，iced 使用设备共享 compositor） |
 | `tracing` | 将 FFmpeg 和各 crate 日志转发到应用安装的 `tracing` subscriber |
 
@@ -61,7 +62,7 @@ wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egu
 
 `VideoFrame::path` 与 `DecodeMethod` 统一使用 `ZeroCopy(backend)`、`Readback(backend)` 和 `Software`。可用 `frame.path.is_zero_copy()` 判断像素是否始终留在 GPU。
 
-`Player::open` 会申请适合所选后端的纹理功能。使用 `open_on_device` 时，VA-API 要求 Vulkan 设备已启用 DMA-BUF 导入、DRM modifier 和外部队列归属扩展，D3D12VA 零拷贝要求 DX12 设备。NV12 需要 `TEXTURE_FORMAT_NV12`，P010 需要 `TEXTURE_FORMAT_P010` 和 `TEXTURE_FORMAT_16BIT_NORM`。VA-API 当前导入单 DMA-BUF 对象的解码表面。
+`Player::open` 会申请适合所选后端的纹理功能。使用 `open_on_device` 时，VA-API 要求 Vulkan 设备已启用 DMA-BUF 导入、DRM modifier 和外部队列归属扩展，D3D12VA 零拷贝要求 DX12 设备。NV12 需要 `TEXTURE_FORMAT_NV12`，P010 需要 `TEXTURE_FORMAT_P010` 和 `TEXTURE_FORMAT_16BIT_NORM`。VA-API 可导入使用同一 DRM modifier 的 1 至 4 个 DMA-BUF 对象。多对象导入需要驱动支持 disjoint 绑定。提交后通过队列完成回调释放解码帧引用，同时最多保留两次未完成的转换，积压时等待最早一次提交。
 
 ### 可选的自动解码设备选择
 
@@ -235,7 +236,7 @@ egui 在有可选项时显示「轨道」菜单，iced 将轨道列在「更多�
 
 `VideoFrame.texture` 保留裁剪后的像素。自绘时使用 `VideoRect::fit_frame` 配合 `VideoRenderer::prepare`，或直接使用 `display_size()` 和 `texture_uv()`。支持非方形像素、90°、180°、270° 旋转及镜像组合。先旋转，再按 `mirrored` 水平翻转。视频显示和截图均不支持任意角度旋转。
 
-常用的 YUV420P、YUV420P10LE、NV12 和 P010 可上传 Y、UV 平面，在 GPU 上和硬解导入帧共用转换着色器。其他软解格式回退到 swscale。着色器支持 BT.2020 原色转换、PQ 和 HLG 到 SDR 的固定曲线映射，HLG 使用 1000 nit 参考峰值。通过 `PlayerOptions.output` 选择输出。10 位和 ICC 校正需要上述 GPU 平面转换路径，遇到只能通过 swscale 转 RGBA8 的输入会返回配置错误。
+常用的 YUV420P、YUV420P10LE、NV12 和 P010 可上传 Y、UV 平面，在 GPU 上和硬解导入帧共用转换着色器。其他软解格式回退到 swscale。着色器支持 BT.2020 原色转换、PQ 和 HLG 到 SDR 的固定曲线映射，HLG 使用 1000 nit 参考峰值。检测到隔行标记时，按首场的奇偶顺序保留对应扫描线，用相邻行插值补齐另一场，每个输入帧输出一帧。GPU 转换和 RGBA8 回退都支持此处理。通过 `PlayerOptions.output` 选择输出。10 位和 ICC 校正需要上述 GPU 平面转换路径，遇到只能通过 swscale 转 RGBA8 的输入会返回配置错误。
 
 - `VideoOutput::Sdr8` 默认输出 RGBA8，`Sdr10` 输出 RGB10A2，两者都将 HDR 映射到 SDR。
 - `VideoOutput::Passthrough10` 输出 RGB10A2，保留源原色和传递函数，跳过 SDR 映射和 ICC 校正。`VideoFrame.source_color` 提供 FFmpeg 原色和传递函数编号，`VideoFrame.hdr` 传递母版显示器原色、白点、亮度、MaxCLL 和 MaxFALL。逐帧数据优先，缺失时读取流级数据。仅支持静态元数据。应用需要选择匹配的非 sRGB HDR 显示面，并将元数据提交给平台。内置 GUI 窗口不会自动开启系统 HDR。直通模式的 PNG 截图保留源编码数值并量化到 8 位。
@@ -267,7 +268,14 @@ if let Some(frame) = update.frame {
 }
 ```
 
-`poll()` 返回阶段、媒体元数据、播放快照和字幕，只保留最新未取走的帧。命令队列容量为 32，满时 `send` 返回原命令。丢弃句柄会请求取消。后台选路使用 `select_on_device`，共享 Vulkan Video 专用设备仍走手动接口。后台切轨结果在 `track_result` 中返回，切换音频设备失败可读取 `audio_device_error`。
+`poll()` 返回阶段、媒体元数据、播放快照和字幕，只保留最新未取走的帧。命令队列容量为 32，满时 `send` 返回原命令。丢弃句柄会请求取消。共享 Vulkan Video 专用设备仍走手动接口。后台切轨结果在 `track_result` 中返回，切换音频设备失败可读取 `audio_device_error`。
+
+使用 `PlayerRequest::worker(WorkerOptions { .. })` 配置后台任务。
+
+- 已有渲染设备时，`adapters` 首项传创建该设备的适配器，后续适配器用于硬解回读。`hooks` 接收一个线程安全的工厂，在工作线程创建独立的 `SelectionHooks`，调用过滤、排序、失败和选中回调。
+- 需要由工作线程决定渲染设备时，启用 `worker-adapters`，传入能在目标窗口呈现的适配器列表，调用 `PlaybackWorker::start_on_adapters(request, adapters)`。从 `WorkerUpdate.graphics` 取得选中的适配器、设备和队列。重连沿用渲染设备。
+- `Player::set_buffer_policy` 和 `PlaybackCommand::Buffer` 可设置预读时长、视频队列帧数和压缩包缓存字节目标。缓存默认关闭，每次播放更新至多额外读一个包，允许最后一个包超出目标。降低目标时按顺序消耗已有数据，定位时清空。帧数上限为 4096，缓存目标上限为 256 MiB。
+- 手动解码遇到数据损坏或格式变化时，最多连续跳过三次错误。硬件或外部解码器首次故障时尝试重建同一路径。可通过 `Player::last_recovery()` 或 `WorkerUpdate.recovery` 区分跳过、重启、自动回退及需要重新打开输入的错误。
 
 `Playlist::new(requests, &device, &queue)` 打开首项，发送 `PlaybackCommand::Play` 后持续调用 `poll()` 即可在自然结束后自动进入下一项。可调用 `play_next()`、`play_at(index, position)`，已知时长的内容在内存中记录续播位置。每次切换使用独立取消令牌。
 
@@ -283,16 +291,28 @@ egui 和 iced 的「更多」菜单提供章节、下一帧、单项循环、关
 
 - egui 运行器设置 `RunnerOptions { background: true, ..Default::default() }`。参考 [minimal_egui](examples/minimal_egui.rs)。
 - iced 使用 `runner::run_background`，通过 `runner::request()` 取得请求，使用 `VideoPlayer::builder().background(true).source(...)` 构建组件。首次渲染获得设备后再启动工作线程。参考 [minimal_iced](examples/minimal_iced.rs)。
-- 嵌入已有渲染器时，两个前端均可使用 `.background(true).source(path).device(&device, &queue)`。后台线程负责媒体打开、试解、更新、定位和切轨。窗口和渲染设备初始化仍在前台进行。运行器选择首个可呈现的适配器，解码选路限定在已创建的渲染设备上。
+- 嵌入已有渲染器时，两个前端均可使用 `.background(true).source(path).device(&device, &queue)`。后台线程负责媒体打开、试解、更新、定位和切轨。窗口和渲染设备初始化仍在前台进行。运行器选择首个可呈现的适配器，输出纹理始终在该设备上创建。
 - `worker_stage()` 返回探测、准备、就绪、重连或停止阶段。用 `state()`、`video_info()` 和 `active_tracks()` 读取快照。后台模式的控制调用成功表示命令已排队，切轨完成或失败通过播放事件确认。继续驱动 GUI 更新以接收结果。
 - 换源或重试会取消旧任务。也可以调用 `cancel_background()`，再用 `retry()` 重开。GUI 为每次打开创建独立的子令牌，取消父令牌会中断所有子任务。
 - 默认同步模式保留直接传入 `.player(player)`、自定义选路钩子和需要借用原生播放器的回调。后台模式下 `player()`、`player_mut()` 返回 `None`。
 
 ### HTTP 点播重连
 
-`PlaybackWorker` 和后台 GUI 在播放已知时长、可定位的 HTTP 或 HTTPS 输入时，会对临时输入错误尝试重连。每次打开一个播放项最多重试三次，分别等待 200、400 和 800 毫秒。通过 `WorkerStage::Reconnecting` 和 `WorkerUpdate.reconnects` 观察进度。重连复用原请求，恢复出错前的位置、播放或暂停状态、轨道、音量、输出设备、倍速和循环设置。
+`PlaybackWorker` 和后台 GUI 在播放已知时长、可定位的 HTTP 或 HTTPS 输入时，会对临时输入错误尝试重连。默认每次打开一个播放项最多重试三次，分别等待 200、400 和 800 毫秒。通过 `WorkerStage::Reconnecting` 和 `WorkerUpdate.reconnects` 观察进度。重连复用原请求，恢复出错前的位置、播放或暂停状态、轨道、音量、输出设备、倍速和循环设置。
 
-正常播完、初次打开失败、认证失败、不可定位的直播和单纯的解码错误不触发这套重连。链接过期时可用 `SourceProvider` 获取新地址。退避期间可取消。正在进行的 FFmpeg 读操作仍依赖中断回调，网络超时可用 `rw_timeout` 配置。
+初次打开时的临时 HTTP 错误也使用该策略。`WorkerOptions.retry` 可设置总次数、初始等待、等待上限和刷新超时。次数设为 0 可关闭。使用 `request.worker.refresh = Some(std::sync::Arc::new(|| Box::new(MyProvider::default())))` 注册自己的 `SourceProvider`。遇到 HTTP 401、403 或过期授权错误时，工作线程以 `SourceResolveReason::Reconnect` 轮询，采用新请求的地址和输入选项，保留原有选路策略。退避和刷新均可取消。FFmpeg 网络读超时可用 `rw_timeout` 配置。
+
+### HLS 码率和时移
+
+将 `request.worker.hls` 设为 `Some(HlsOptions::default())` 启用管理，适用于本地或同源 HTTP(S) 的分片对齐、音视频复用播放列表。清单上限为 2 MiB。默认从最低码率开始，每两秒根据解复用读取耗时和已读压缩包大小估算吞吐量，预留 30% 余量。使用 `HlsOptions.max_bitrate` 或 `PlaybackCommand::HlsBitrate(Some(码率))` 设置偏好的上限，单位为 bit/s。没有满足上限的档位时使用最低档。切换档位要重新打开输入，可能短暂缓冲。
+
+`WorkerUpdate.hls` 包含当前标称码率、可用窗口时长、首分片序号和估算的直播延迟。`target_latency` 默认 3 秒。`LiveDelay` 从最新已发布分片的末尾向前定位，`Seek` 从当前窗口开头定位。直播定位限制在可用窗口内，向前取整到分片起点。点播仍按媒体时间定位。
+
+### 性能与诊断
+
+`PlaybackInfo.input` 分别记录解复用和编解码器调用的累计墙钟耗时，以及当前预读字节数。启用 `TIMESTAMP_QUERY` 的设备可异步返回最近一次 GPU 转换耗时 `gpu_conversion`。`audio_latency` 使用 CPAL 的回调和预计播放时间差，`mixer_position` 从上一次音频队列重建开始计时。无法测量时对应值为 `None`。
+
+`diagnostic_report(&request, &player.playback_info(), player.audio_device())` 返回可保存的文本。报告仅包含传输类型、请求头和选项数量、流量、解码路径、尺寸、计时、音频路由类型和声道等指标。地址、路径、请求头内容、设备名和原始错误日志均省略。
 
 ### 音频设备
 
@@ -300,9 +320,11 @@ egui 和 iced 的「更多」菜单提供章节、下一帧、单项循环、关
 
 - 已启用音频的 `Player` 和两个 GUI 组件支持 `set_audio_device(Some(name))`，传入 `None` 切回默认输出。用 `audio_device()` 查询请求的名称。新设备打开失败时保留原输出。
 - 后台可发送 `PlaybackCommand::AudioDevice(Some(name.into()))`。GUI 使用 `take_audio_device_error()` 读取异步切换错误。
-- 可定位输入切换时从当前位置重新缓冲。直播切换后从后续音频包继续，可能短暂静音。收到音频流错误回调后，播放器在下一次更新时尝试打开默认输出。当前未主动监听系统默认设备变化，默认输出也无法打开时需要重试。
+- 可定位输入切换时从当前位置重新缓冲。直播切换后从后续音频包继续，可能短暂静音。收到音频流错误回调后，播放器在下一次更新时尝试打开默认输出。egui 和 iced 的「更多」菜单列出可用设备。输出线程约每秒刷新列表，指定设备消失或跟随系统时默认设备发生变化，下一次更新会尝试重新打开默认输出。Linux 优先通过可选的 `pactl get-default-sink` 检查默认路由，其余情况按 CPAL 输出名称判断。默认输出也无法打开时需要重试。
 
 ## 媒体回归测试
+
+`scripts/test-p1.sh` 需要带 libx264、AAC、FFV1 和 HLS 支持的 FFmpeg、可用的 wgpu 适配器和本机 TCP 回环。脚本为两个 wgpu 版本生成临时样本，验证选路钩子、403 刷新、码率切换、直播时移、去交错、缓存和诊断脱敏。Linux 可设置 `VIDEO_PLAYER_REAL_AUDIO=1` 在真实输出上用静音样本检查故障标志触发后的流重建及音画时钟，设置 `VIDEO_PLAYER_VAAPI=1` 检查 VA 表面生命周期。安装了 ALSA PipeWire 插件时，设置 `VIDEO_PLAYER_TEST_HOTPLUG=1` 可在进程私有的 ALSA 配置中移除一个正在使用的输出别名，验证自动切回默认输出。测试不会修改系统默认设备。
 
 `scripts/test-media.sh` 通过 Python 3 和本地 FFmpeg 命令生成临时多轨、章节、字幕、10 位 PQ、旋转和纯音频样本，并用本机 TCP 临时端口模拟不可定位的直播源。设置 `VIDEO_PLAYER_TEST_GPU=1` 后还会在 wgpu 27 和 30 上验证切轨、首帧、PNG、后台播放、播放列表、逐帧和区间循环，并运行双 GUI 无窗口测试、本机 HTTP 慢打开取消和断流重连测试。检测到 libass 时还测试 ASS 动画，Linux 上检测到 lcms2 时会测试已知 PQ 灰阶、10 位直通和线性显示器 ICC 校正。设置 `VIDEO_PLAYER_TEST_AUDIO=1` 可验证带音频输出的切轨及设备切换。用 `VIDEO_PLAYER_TEST_OUTPUT` 指定测试输出名。CI 使用 ALSA 虚拟输出和 Mesa 软件 Vulkan 驱动，物理 GPU 的零拷贝兼容性需要额外实机验证。
 

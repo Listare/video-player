@@ -11,6 +11,15 @@ pub fn audio_output_devices() -> Result<Vec<String>, Error> {
     Ok(Vec::new())
 }
 impl AudioOutput {
+    pub fn mixer_position(&self) -> Duration {
+        match *self {}
+    }
+    pub fn devices(&self) -> std::sync::Arc<[String]> {
+        match *self {}
+    }
+    pub fn latency(&self) -> Option<Duration> {
+        match *self {}
+    }
     pub fn with_layout(_: Option<&str>, volume: f32, _: crate::AudioLayout) -> Result<Self, Error> {
         Self::open(volume)
     }

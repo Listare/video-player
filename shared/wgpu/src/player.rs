@@ -499,6 +499,39 @@ pub enum PlayerEvent {
     Error(String),
 }
 
+/// Runtime buffering targets. Smaller limits drain queues without discarding frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferPolicy {
+    /// Decode horizon in media time.
+    pub ahead: Duration,
+    /// Upper bound on the number of queued video frames.
+    pub frames: std::num::NonZeroUsize,
+    /// Compressed packet queue target in bytes. Zero disables prefetch.
+    pub cache_bytes: u64,
+}
+impl From<PlayerOptions> for BufferPolicy {
+    fn from(o: PlayerOptions) -> Self {
+        Self {
+            ahead: o.buffer_ahead,
+            frames: o.buffered_frames,
+            cache_bytes: 0,
+        }
+    }
+}
+
+/// How a decode failure was handled by the playback loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    /// Discard a damaged packet and continue.
+    SkipPacket,
+    /// Restart the same manually chosen decoder.
+    RestartDecoder,
+    /// Automatic selection changed the decoder.
+    Fallback,
+    /// The current input cannot continue.
+    Reopen,
+}
+
 /// A video decoder, playback clock and renderer bound to one wgpu device. Open paused, then call [Self::play] and drive [Self::update] from the render loop.
 pub struct Player {
     // The FFmpeg contexts must drop before the Vulkan device and extension names.
@@ -532,6 +565,9 @@ pub struct Player {
     audio_start: u64,
     eof: bool,
     failed: bool,
+    cache_bytes: u64,
+    failures: u8,
+    recovery: Option<RecoveryAction>,
 }
 
 /// An open demuxer that can be handed to the player after examining the stream.
@@ -978,6 +1014,9 @@ impl Player {
             audio_start: 0,
             eof: false,
             failed: false,
+            cache_bytes: 0,
+            failures: 0,
+            recovery: None,
         }
     }
 
@@ -1291,6 +1330,13 @@ impl Player {
         self.seeking
     }
 
+    /// Latest nonblocking snapshot of available audio outputs.
+    pub fn audio_devices(&self) -> Arc<[String]> {
+        self.audio
+            .as_ref()
+            .map(AudioOutput::devices)
+            .unwrap_or_default()
+    }
     /// Negotiated mixer channel count (2, 6 or 8).
     pub fn audio_channels(&self) -> Option<usize> {
         self.audio.as_ref().map(AudioOutput::channels)
@@ -1388,6 +1434,31 @@ impl Player {
         }
     }
 
+    /// Current queue limits, including compressed network read-ahead.
+    pub fn buffer_policy(&self) -> BufferPolicy {
+        BufferPolicy {
+            cache_bytes: self.cache_bytes,
+            ..self.options.into()
+        }
+    }
+    /// Update queue targets without reopening or dropping queued data.
+    pub fn set_buffer_policy(&mut self, policy: BufferPolicy) -> Result<(), Error> {
+        if policy.cache_bytes > 256 * 1024 * 1024 || policy.frames.get() > 4096 {
+            return Err(Error::Configuration(
+                "buffer limits exceed 256 MiB or 4096 frames",
+            ));
+        }
+        self.options.buffer_ahead = policy.ahead;
+        self.options.buffered_frames = policy.frames;
+        self.cache_bytes = policy.cache_bytes;
+        self.renderer.set_capacity(policy.frames.get());
+        Ok(())
+    }
+    /// Most recent recovery decision, retained across subsequent successful updates.
+    pub fn last_recovery(&self) -> Option<RecoveryAction> {
+        self.recovery
+    }
+
     /// Read playback and input counters without advancing the decoder.
     pub fn playback_info(&self) -> PlaybackInfo {
         let position = self.position();
@@ -1401,6 +1472,10 @@ impl Player {
             end.saturating_sub(position)
         });
         PlaybackInfo {
+            audio_channels: self.audio_channels(),
+            gpu_conversion: self.renderer.conversion_time(),
+            mixer_position: self.audio.as_ref().map(AudioOutput::mixer_position),
+            audio_latency: self.audio.as_ref().and_then(AudioOutput::latency),
             status: self.status_at(position),
             position,
             duration: self.duration(),
@@ -1493,9 +1568,18 @@ impl Player {
             ));
         }
         let result = self.update_inner();
+        if result.is_ok()
+            && self.cache_bytes != 0
+            && self.is_playing()
+            && !self.seeking
+            && !self.eof
+        {
+            self.decoder.prefetch(self.cache_bytes);
+        }
         self.sample_input();
         match result {
             Ok(Some(frame)) => {
+                self.failures = 0;
                 self.delivered_video_frames += 1;
                 if let Err(error) = self.monitor_auto_decode() {
                     self.failed = true;
@@ -1513,16 +1597,59 @@ impl Player {
                 Ok(None)
             }
             Err(error) => {
+                let input_error = self.decoder.is_input_error(&error)
+                    || matches!(
+                        error.ffmpeg_kind(),
+                        Some(crate::FfmpegErrorKind::Http(_) | crate::FfmpegErrorKind::Cancelled)
+                    );
+                self.failures = self.failures.saturating_add(1);
+                if !input_error && self.auto.is_none() {
+                    use crate::FfmpegErrorKind::*;
+                    if self.failures <= 3
+                        && (matches!(error, Error::InvalidFrame)
+                            || matches!(
+                                error.ffmpeg_kind(),
+                                Some(InvalidData | InputChanged | OutputChanged)
+                            ))
+                    {
+                        self.recovery = Some(RecoveryAction::SkipPacket);
+                        return Ok(None);
+                    }
+                    if self.failures == 1
+                        && (matches!(error, Error::Hardware(_))
+                            || matches!(error.ffmpeg_kind(), Some(External)))
+                    {
+                        let backend = self.backend.clone();
+                        let position = self.position();
+                        if let Ok(device) = backend.open(self.device()) {
+                            self.decoder.reset();
+                            if self
+                                .try_activate_backend(
+                                    &backend,
+                                    device.as_ref(),
+                                    self.options,
+                                    position,
+                                )
+                                .is_ok()
+                            {
+                                self.recovery = Some(RecoveryAction::RestartDecoder);
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
                 if self.auto.is_some()
-                    && !self.interrupted_input(&error)
+                    && !input_error
                     && matches!(
                         error,
                         Error::Hardware(_) | Error::Ffmpeg { .. } | Error::InvalidFrame
                     )
                     && self.recover_auto_decode_from_failure(&error).is_ok()
                 {
+                    self.recovery = Some(RecoveryAction::Fallback);
                     return Ok(None);
                 }
+                self.recovery = Some(RecoveryAction::Reopen);
                 self.failed = true;
                 self.pause();
                 Err(error)

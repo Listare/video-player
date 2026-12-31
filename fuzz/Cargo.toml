@@ -1,0 +1,29 @@
+[package]
+name = "video-player-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tempfile = "3"
+video-player-core = { path = "../crates/video-player-core", default-features = false }
+
+[[bin]]
+name = "subtitle"
+path = "fuzz_targets/subtitle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "media"
+path = "fuzz_targets/media.rs"
+test = false
+doc = false
+bench = false

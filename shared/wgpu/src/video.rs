@@ -137,6 +137,8 @@ impl Timer {
 }
 
 pub(crate) struct Renderer {
+    #[cfg(test)]
+    pub(crate) imported_format: Option<wgpu::TextureFormat>,
     timer: Option<Timer>,
     #[cfg(all(test, target_os = "linux"))]
     surfaces: Vec<(usize, Arc<std::sync::atomic::AtomicBool>)>,
@@ -197,6 +199,8 @@ impl Renderer {
         }
         Self {
             timer: Timer::new(device, queue),
+            #[cfg(test)]
+            imported_format: None,
             #[cfg(target_os = "linux")]
             pending: Default::default(),
             #[cfg(all(test, target_os = "linux"))]
@@ -543,6 +547,10 @@ impl Renderer {
         layer: u32,
         target: &wgpu::Texture,
     ) -> wgpu::CommandEncoder {
+        #[cfg(test)]
+        {
+            self.imported_format = Some(texture.format());
+        }
         let y = texture.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::Plane0,
             dimension: Some(wgpu::TextureViewDimension::D2),

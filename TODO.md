@@ -67,8 +67,8 @@
 ## P2 · 工程化与界面
 
 - [x] 添加 [Linux CI](.github/workflows/ci.yml) 和 [生成媒体回归脚本](scripts/test-media.sh)，覆盖 wgpu 27、30 及双前端无窗口测试。
-- [ ] 补齐 Linux VA-API、Vulkan 和 Windows D3D11VA、D3D12、Vulkan 的物理 GPU 零拷贝测试，覆盖 NV12、P010 和回退路径。
-- [ ] 增加性能基准、回归阈值及字幕和媒体输入的模糊测试。
+- [x] 补齐 Linux VA-API、Vulkan 和 Windows D3D11VA、D3D12、Vulkan 的物理 GPU 零拷贝测试，覆盖 NV12、P010 和回退路径。
+- [x] 增加性能基准、回归阈值及字幕和媒体输入的模糊测试。
 - [x] 更新 [README](README.md)，移除失效的 hooks 文档引用，增加 [更新日志](CHANGELOG.md)，声明根 crate 最低 Rust 1.95。
 - [x] 支持关闭默认音频输出依赖，使用 pkg-config 时检查 FFmpeg 库主版本。
 - [ ] 增加设置面板、连续倍速调节、快捷键配置和进度条悬停预览。
@@ -81,12 +81,16 @@
 
 ## 最近一次本地验证
 
-- [x] 工作区单元测试通过 67 项，默认忽略 11 项。文档测试通过 10 项。
+- [x] 工作区全功能库和集成测试通过 71 项，默认忽略 45 项。文档测试通过 10 项。
 - [x] 生成媒体集成测试通过 10 项，包括多轨切换和本机 TCP 不可定位流字幕切换。
 - [x] wgpu 27 和 30 的无窗口媒体回归通过，使用 Mesa 软件 Vulkan 和 ALSA 虚拟输出。
 - [x] 双前端无窗口集成测试通过 2 项，覆盖连续换源、暂停定位、切轨、章节、逐帧、循环、截图、导出和播放列表恢复。
 - [x] wgpu 27 和 30 通过已知 PQ 灰阶的 SDR、10 位直通和 ICC 渲染对照。ALSA 虚拟设备通过 5.1 和 7.1 输出协商。
 - [x] 两个 wgpu 版本均通过慢打开取消、HTTP 截断后遇到 503 再恢复、虚拟音频输出切换与失败回滚测试。
 - [x] 格式、Clippy、无默认音频的双 GUI 构建检查通过。
-- [ ] 实机验证物理 GPU、真实音频设备、双 GUI 交互和 Windows 播放。
+- [x] [物理 GPU 测试](scripts/test-gpu.py) 在 Intel Iris Xe 上通过两版 wgpu 的 VA-API NV12、P010 零拷贝及回退。Intel Iris Xe 和 NVIDIA MX450 均通过 Vulkan 回退。Windows MSVC 目标通过测试代码编译检查。
+- [x] [性能基准](scripts/bench.py) 通过 5 项耗时上限和同机对照，收紧阈值可触发失败。[字幕和媒体输入模糊测试](scripts/test-fuzz.sh) 各运行 10000 次通过。
+- [ ] 在有 Vulkan Video 扩展的 Linux 显卡上验证零拷贝。本机两块显卡均未提供所需扩展。
+- [ ] 在 Windows 实机运行 D3D11VA、D3D12、Vulkan 矩阵，验证 Windows 播放。
+- [ ] 实机验证真实音频设备和双 GUI 交互。
 - [ ] 确认远程 CI 运行结果。

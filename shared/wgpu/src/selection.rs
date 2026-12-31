@@ -294,7 +294,7 @@ impl SelectionOptions {
     /// The wgpu backends compatible with this playback configuration.
     pub fn backends(self) -> wgpu::Backends {
         match (cfg!(windows), self.backend.filter(|_| self.zero_copy)) {
-            (true, Some(HardwareBackend::D3d12)) => wgpu::Backends::DX12,
+            (true, Some(HardwareBackend::D3d12 | HardwareBackend::D3d11va)) => wgpu::Backends::DX12,
             (true, None) => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
             _ => wgpu::Backends::VULKAN,
         }

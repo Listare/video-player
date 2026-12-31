@@ -48,3 +48,9 @@ jobs:
           test -f "$VK_DRIVER_FILES"
           cargo test -p video-player-core --lib surround_negotiation -- --ignored
           scripts/test-media.sh
+      - name: Check core playback latency budgets
+        run: python3 scripts/bench.py
+      - name: Exercise subtitle and media input fuzz targets
+        run: |
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+          scripts/test-fuzz.sh

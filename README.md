@@ -50,6 +50,7 @@ wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egu
 | --- | --- | --- |
 | `Vulkan` | Linux、Windows | Vulkan 1.3 上共享同一个 Vulkan 设备。兼容的 NV12 和 P010 解码图像由 wgpu 直接采样，GPU 渲染为 RGBA |
 | `Vaapi` | Linux | 通过 DMA-BUF 将兼容的 NV12 或 P010 解码表面导入 Vulkan 1.2 设备，在 GPU 上转换为 RGBA |
+| `D3d11va` | Windows | 在同一适配器上将 D3D11 共享纹理导入 DX12 渲染设备 |
 | `D3d12` | Windows | 与 wgpu 的 DX12 后端共享 D3D12 设备，直接采样兼容的 NV12 或 P010 解码纹理，在 GPU 上转换为 RGBA |
 
 | 手动选择 | 行为 |
@@ -327,6 +328,45 @@ egui 和 iced 的「更多」菜单提供章节、下一帧、单项循环、关
 `scripts/test-p1.sh` 需要带 libx264、AAC、FFV1 和 HLS 支持的 FFmpeg、可用的 wgpu 适配器和本机 TCP 回环。脚本为两个 wgpu 版本生成临时样本，验证选路钩子、403 刷新、码率切换、直播时移、去交错、缓存和诊断脱敏。Linux 可设置 `VIDEO_PLAYER_REAL_AUDIO=1` 在真实输出上用静音样本检查故障标志触发后的流重建及音画时钟，设置 `VIDEO_PLAYER_VAAPI=1` 检查 VA 表面生命周期。安装了 ALSA PipeWire 插件时，设置 `VIDEO_PLAYER_TEST_HOTPLUG=1` 可在进程私有的 ALSA 配置中移除一个正在使用的输出别名，验证自动切回默认输出。测试不会修改系统默认设备。
 
 `scripts/test-media.sh` 通过 Python 3 和本地 FFmpeg 命令生成临时多轨、章节、字幕、10 位 PQ、旋转和纯音频样本，并用本机 TCP 临时端口模拟不可定位的直播源。设置 `VIDEO_PLAYER_TEST_GPU=1` 后还会在 wgpu 27 和 30 上验证切轨、首帧、PNG、后台播放、播放列表、逐帧和区间循环，并运行双 GUI 无窗口测试、本机 HTTP 慢打开取消和断流重连测试。检测到 libass 时还测试 ASS 动画，Linux 上检测到 lcms2 时会测试已知 PQ 灰阶、10 位直通和线性显示器 ICC 校正。设置 `VIDEO_PLAYER_TEST_AUDIO=1` 可验证带音频输出的切轨及设备切换。用 `VIDEO_PLAYER_TEST_OUTPUT` 指定测试输出名。CI 使用 ALSA 虚拟输出和 Mesa 软件 Vulkan 驱动，物理 GPU 的零拷贝兼容性需要额外实机验证。
+
+### 物理 GPU 测试
+
+在有物理显卡的机器运行 [test-gpu.py](scripts/test-gpu.py)。需要 Python 3、支持 libx264 和 10 位 libx265 的 FFmpeg 命令行工具，以及启用了目标硬件后端的 FFmpeg 9 开发库。脚本生成 640×360 的 H.264 和 HEVC Main 10 短片，不使用本地视频。默认对当前平台所有后端执行 wgpu 27 和 30 两组测试。可按显卡支持情况分别运行。
+
+```sh
+# Linux
+python3 scripts/test-gpu.py --backend vaapi --adapter Intel
+# Windows
+python scripts/test-gpu.py --backend d3d11va --backend d3d12
+# Linux 或 Windows
+python3 scripts/test-gpu.py --backend vulkan
+python3 scripts/test-gpu.py --backend vulkan --fallback-only
+```
+
+`--adapter` 按名称子串筛选物理适配器，省略时使用首个匹配设备。严格测试断言实际解码路径和导入纹理格式（NV12、P010），校验首帧和定位后的画面、时间戳及旧纹理内容。与同设备软解结果相比，每个 RGB 通道的平均绝对误差须小于 2 个 8 位码值。缺少目标扩展或解码能力会导致严格用例失败。回退用例使用未启用共享解码或平面导入功能的普通渲染设备，检查自动选路能回读或软解，并验证关闭回读后能软解。`--fallback-only` 单独执行这部分。
+
+### 性能基准与模糊测试
+
+```sh
+python3 scripts/bench.py
+python3 scripts/bench.py --save /tmp/playback-base.json
+python3 scripts/bench.py --baseline /tmp/playback-base.json --tolerance 0.25
+FUZZ_RUNS=10000 scripts/test-fuzz.sh
+```
+
+[基准](crates/video-player-core/benches/playback.rs) 使用优化构建，每项预热后测量 9 批，每批至少 20 毫秒，报告每次操作耗时的中位数。媒体为 320×180 的 FFV1 视频。首帧和连续解码都包含打开输入、软件解码和 YUV 平面打包。CI 使用 [脚本](scripts/bench.py) 中的固定上限。
+
+| 操作 | 耗时上限 |
+| --- | ---: |
+| 解析 1000 条 SRT | 5 ms |
+| 跳转查询一条字幕 | 2 µs |
+| 探测媒体 | 5 ms |
+| 取得首帧 | 20 ms |
+| 解码 48 帧 | 200 ms |
+
+`--save` 仅在通过时保存纳秒基线。建议在同一台空闲机器上测量前后版本。指定 `--baseline` 后，默认允许增加 25%，同时仍检查固定上限。缺失指标或任意一项超限均以非零状态退出。
+
+[fuzz](fuzz/) 是独立的 Cargo 工作区。Linux CI 通过 [test-fuzz.sh](scripts/test-fuzz.sh) 为 Rust 代码开启覆盖率插桩，使用 libFuzzer 对两个目标各运行 1000 次。字幕目标检查 SRT、ASS 的重叠、时间边界和反向查询。媒体目标只通过临时文件接受本地 WAV、YUV4MPEG2，覆盖探测、解码、预读、定位和取消。单个输入上限为 64 KiB。初始样本放在 `fuzz/seeds`，新增语料和失败样本分别保存到 `fuzz/corpus` 和 `fuzz/artifacts`。
 
 ## FFmpeg 日志
 

@@ -2759,3 +2759,7 @@ mod tests {
         assert_eq!(state.ranked_tried_indices(), vec![0, 1, 3]);
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[path = "physical_gpu.rs"]
+mod physical_gpu;

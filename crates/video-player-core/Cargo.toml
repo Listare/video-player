@@ -30,3 +30,7 @@ cc = "1"
 pkg-config = "0.3"
 [package.metadata.docs.rs]
 all-features = true
+
+[[bench]]
+name = "playback"
+harness = false

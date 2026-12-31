@@ -2,7 +2,7 @@
 
 Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`libavutil`、`libswresample` 和 `libswscale`。视频输出为可供应用采样的 wgpu RGBA8 或 RGB10A2 纹理，默认音频输出依赖 rodio 和包含 atempo 的 FFmpeg 9 `libavfilter`。
 
-根 crate 声明 Rust 1.95 为最低版本，与 egui 依赖一致。目前支持 x86-64 Linux 和 Windows。macOS 和 ARM Linux 暂不支持。
+根 crate 声明 Rust 1.95 为最低版本，与 egui 依赖一致。目前支持 x86-64 Linux 和 Windows。macOS、ARM Linux 暂不支持，移动端（Android、iOS）与 Web（WASM）暂时不做。
 
 选择同一输出名称和声道偏好的播放器和后台候选共享输出流，各自使用独立的音频队列。最后一个播放器关闭后保留输出流 5 秒，便于切换或重连。Linux 打开输出流时通过可选的 `pw-metadata` 查询 PipeWire 时钟，优先使用非零的 `clock.force-rate`，其次使用 `clock.rate`。查询失败时先尝试 48 kHz，设备不接受时回退到 CPAL 支持的配置。正常倍速下 FFmpeg 直接转换到 rodio 协商的输出采样率。独立使用 core 时可通过 `Decoder::audio_at_rate` 指定采样率，原有 `Decoder::audio` 仍输出 48 kHz。
 
@@ -672,8 +672,8 @@ let controls = Controls::default()
     });
 ```
 
-- 可开关：`play_pause`、`restart`、`seek`、`time`、`volume`、`speed`、`status`、`fullscreen`、`stats`、`shortcuts`、`auto_hide`。`Controls::hidden()` 同时关闭控制条和快捷键。`scale` 控制条整体缩放，`compact_width` 控制紧凑布局阈值。
-- 内置交互：点击视频播放/暂停、双击全屏（`fullscreen` 开启时）、进度条拖动显示目标时间并在松手后 seek、缓冲区间显示、音量内联/悬停弹出切换、错误/重试、结束/重播、缓冲/首帧占位、播放信息统计浮层。
+- 可开关：`play_pause`、`restart`、`seek`、`time`、`volume`、`speed`、`tracks`、`tools`、`settings`、`hover_preview`、`touch_gestures`、`status`、`fullscreen`、`stats`、`shortcuts`、`auto_hide`。`Controls::hidden()` 同时关闭控制条和快捷键。`scale` 控制条整体缩放，`compact_width` 控制紧凑布局阈值。
+- 内置交互：点击视频播放/暂停、双击全屏（`fullscreen` 开启时）、进度条拖动显示目标时间并在松手后 seek、进度条悬停预览（时间戳、章节标题与本地文件后台缩略图）、缓冲区间显示、音量内联/悬停弹出切换、设置面板（连续倍速滑块 `0.25×–4×`、界面开关、快捷键在线改键与重置）、触屏手势（点击、左右双击快进退、水平滑动快进退、右侧垂直滑动调音量）、无障碍标签与键盘焦点环（`Esc` 关闭面板或取消改键）、错误/重试、结束/重播、缓冲/首帧占位、播放信息统计浮层。
 - 界面文案使用 `fluent-rs` 按播放器翻译，内置 `en` / `zh-CN` 位于 `crates/video-player-ui/locales/`，默认跟随系统语言，可在 builder 上通过 `.language(language_id)` 指定；`PlayerTheme` + `.palette(...)` + `.overlay(...)` 覆盖颜色；egui 用 `.extra_controls(|ui, player| ...)` 追加控件或用 `Controls::hidden()` 自行布局；iced 用 `.custom_control(icon, label, command)` 追加按钮，通过 `VideoMessage::Custom(command)` 回传应用。画中画/小窗属于应用窗口管理：库只通过 `PlayerAction::TogglePictureInPicture` / `VideoMessage::Action(TogglePictureInPicture)` 通知动作，由应用决定移动当前窗口或创建新窗口。完整示例演示浏览器式小窗：视频视图移到新的置顶无边框窗口，原窗口显示占位与“返回主窗口”，niri 下用 IPC 设为浮动右下角；egui 可用 `VideoPlayer::move_to_renderer(old_renderer, new_renderer)` 在渲染器/窗口间迁移视图并重绑当前帧纹理。
 - iced 的 `animate` 退化为即时显示/隐藏；egui 使用淡入淡出。
 - 图标来自 Lucide 0.468.0（play、pause、square、refresh-cw、volume-2、volume-x、maximize、minimize、settings、picture-in-picture-2、list-video、more-vertical、bar-chart-3、chevron-left/right），SVG 与许可证位于 `crates/video-player-ui/assets/lucide/`。egui 导出 `Icon` 和可复用的 `IconCache`，iced 导出 `Icon::view(size, color)`。
@@ -687,7 +687,11 @@ egui 默认字体只覆盖拉丁/西里尔字符。`video-player-egui` 会自动
 - 应用自带字体时可用 `install_fallback_font(ctx, "my-cjk", FontData::from_owned(bytes))` 添加最低优先级 fallback；
 - `system_cjk_font_path()` 可查询当前系统发现的字体路径。
 
-iced 使用 iced 自身的文字渲染/系统字体栈，不需要该 Provider。
+iced 使用内置的 `cosmic-text` / `fontdb` 系统字体栈进行中文字体回退；`video-player-iced::fonts` 提供 `install_cjk_font_override`（支持 `VIDEO_PLAYER_CJK_FONT`）、`system_cjk_font_path()` 与 `has_cjk_fallback(...)` 验证接口。
+
+### 跨平台扩展评估
+
+Android、iOS 与 WASM（基于 WebCodecs 而非 FFmpeg）的技术路线和架构拆解见 [平台支持评估](docs/platform-evaluation.md)。当前移动端（Android、iOS）与 Web（WASM）均暂时不做。
 
 ### 状态、动作与事件
 

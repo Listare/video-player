@@ -355,7 +355,10 @@ impl PlaybackController {
         player: &mut P,
         speed: f32,
     ) -> Result<(), P::Error> {
-        player.set_speed(speed)
+        if !speed.is_finite() {
+            return Ok(());
+        }
+        player.set_speed(crate::config::clamp_speed(speed))
     }
 
     pub fn step_speed<P: PlaybackBackend>(

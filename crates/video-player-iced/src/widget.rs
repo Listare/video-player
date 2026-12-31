@@ -1,6 +1,7 @@
 use std::{
     fmt,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use iced_widget::{
@@ -9,6 +10,7 @@ use iced_widget::{
     shader::{Pipeline, Primitive, Program, Viewport},
 };
 
+use video_player_ui::PreviewFrame;
 use video_player_wgpu_27::{Error, Player, VideoFrame, VideoPassLayout, VideoRect, VideoRenderer};
 
 /// A video widget tied to one iced wgpu renderer.
@@ -174,6 +176,148 @@ impl Primitive for VideoPrimitive {
             {
                 draw.draw_last(pass);
             }
+        }
+        true
+    }
+}
+
+/// Lightweight wgpu shader program for displaying a timeline hover thumbnail
+/// without requiring `iced_core::image::Renderer` on the host renderer.
+pub(crate) struct PreviewThumbnail {
+    frame: PreviewFrame,
+}
+
+impl PreviewThumbnail {
+    pub(crate) fn new(frame: PreviewFrame) -> Self {
+        Self { frame }
+    }
+
+    pub(crate) fn view<Message>(self, width: f32, height: f32) -> Shader<Message, Self> {
+        Shader::new(self)
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height))
+    }
+}
+
+impl<Message> Program<Message> for PreviewThumbnail {
+    type State = ();
+    type Primitive = PreviewPrimitive;
+
+    fn draw(&self, _state: &(), _cursor: mouse::Cursor, bounds: Rectangle) -> PreviewPrimitive {
+        PreviewPrimitive {
+            frame: self.frame.clone(),
+            viewport: VideoRect::new(0.0, 0.0, bounds.width, bounds.height),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub(crate) struct PreviewPrimitive {
+    frame: PreviewFrame,
+    viewport: VideoRect,
+}
+
+impl fmt::Debug for PreviewPrimitive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreviewPrimitive")
+            .field("width", &self.frame.width)
+            .field("height", &self.frame.height)
+            .finish()
+    }
+}
+
+#[doc(hidden)]
+pub(crate) struct PreviewPipeline {
+    renderer: VideoRenderer,
+    uploaded: Option<(Duration, u32, u32, VideoFrame)>,
+}
+
+impl Pipeline for PreviewPipeline {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let renderer = VideoRenderer::new(
+            device,
+            &VideoPassLayout {
+                color_formats: &[Some(format)],
+                color_attachment: 0,
+                depth_stencil_format: None,
+                sample_count: 1,
+                multiview_mask: None,
+            },
+        )
+        .expect("iced supplies the preview color attachment");
+        Self {
+            renderer,
+            uploaded: None,
+        }
+    }
+}
+
+impl Primitive for PreviewPrimitive {
+    type Pipeline = PreviewPipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut PreviewPipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _bounds: &Rectangle,
+        _viewport: &Viewport,
+    ) {
+        let w = self.frame.width;
+        let h = self.frame.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let same = pipeline
+            .uploaded
+            .as_ref()
+            .is_some_and(|(ts, uw, uh, _)| *ts == self.frame.timestamp && *uw == w && *uh == h);
+        if same {
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("video-player-preview-thumbnail"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            &self.frame.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        pipeline.uploaded = Some((
+            self.frame.timestamp,
+            w,
+            h,
+            VideoFrame::from_texture(texture),
+        ));
+    }
+
+    fn draw(&self, pipeline: &PreviewPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        if let Some((_, _, _, frame)) = &pipeline.uploaded
+            && let Ok(draw) = pipeline
+                .renderer
+                .prepare(frame, self.viewport, self.viewport)
+        {
+            draw.draw_last(pass);
         }
         true
     }

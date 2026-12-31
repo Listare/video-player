@@ -8,10 +8,11 @@ pub use video_player_wgpu_30::*;
 
 pub use video_player_ui::control;
 pub use video_player_ui::{
-    ControlPosition, Controls, Icon, InitialState, KeyChord, KeyCode, Keymap, OverlayColors,
-    Palette, PlaybackEvent, PlaybackState, PlaybackStatusKind, PlayerAction, PlayerTheme, Rgb,
-    SEEK_STEP, SEEK_STEP_LARGE, SPEEDS, ShortcutAction, Speed, VOLUME_STEP, VolumeStyle,
-    format_time,
+    ControlPosition, Controls, Icon, InitialState, KeyChord, KeyCode, Keymap, MAX_SPEED, MIN_SPEED,
+    OverlayColors, Palette, PlaybackEvent, PlaybackState, PlaybackStatusKind, PlayerAction,
+    PlayerTheme, PreviewFrame, Rgb, SEEK_STEP, SEEK_STEP_LARGE, SPEED_STEP, SPEEDS, ShortcutAction,
+    ShortcutBinding, Speed, TouchAction, TouchFeedback, TouchGestureRecognizer, TouchPhase,
+    VOLUME_STEP, VolumeStyle, clamp_speed, format_time,
 };
 
 pub mod fonts;

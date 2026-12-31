@@ -200,6 +200,23 @@ pub enum KeyCode {
     Character(char),
 }
 
+impl fmt::Display for KeyCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Space => write!(f, "Space"),
+            Self::ArrowLeft => write!(f, "←"),
+            Self::ArrowRight => write!(f, "→"),
+            Self::ArrowUp => write!(f, "↑"),
+            Self::ArrowDown => write!(f, "↓"),
+            Self::Home => write!(f, "Home"),
+            Self::OpenBracket => write!(f, "["),
+            Self::CloseBracket => write!(f, "]"),
+            Self::Digit0 => write!(f, "0"),
+            Self::Character(ch) => write!(f, "{}", ch.to_ascii_uppercase()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 /// A logical key and the Shift state required to trigger it.
 pub struct KeyChord {
@@ -218,6 +235,81 @@ impl KeyChord {
     /// Match a key while Shift is held.
     pub const fn with_shift(key: KeyCode) -> Self {
         Self { key, shift: true }
+    }
+}
+
+impl fmt::Display for KeyChord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.shift {
+            write!(f, "Shift+{}", self.key)
+        } else {
+            write!(f, "{}", self.key)
+        }
+    }
+}
+
+/// Identifies one rebindable entry in [`Keymap`].
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum ShortcutBinding {
+    /// Pause, resume or replay the video.
+    PlayPause,
+    /// Jump back by [`SEEK_STEP`].
+    SeekBackward,
+    /// Jump ahead by [`SEEK_STEP`].
+    SeekForward,
+    /// Jump back by [`SEEK_STEP_LARGE`].
+    SeekBackwardLarge,
+    /// Jump ahead by [`SEEK_STEP_LARGE`].
+    SeekForwardLarge,
+    /// Raise the volume by [`VOLUME_STEP`].
+    VolumeUp,
+    /// Lower the volume by [`VOLUME_STEP`].
+    VolumeDown,
+    /// Select a slower playback rate.
+    SpeedDown,
+    /// Select a faster playback rate.
+    SpeedUp,
+    /// Restore normal 1× playback speed.
+    ResetSpeed,
+    /// Return to the beginning of the media.
+    Restart,
+    /// Toggle fullscreen mode.
+    Fullscreen,
+}
+
+impl ShortcutBinding {
+    /// All configurable shortcut bindings in display order.
+    pub const ALL: [ShortcutBinding; 12] = [
+        Self::PlayPause,
+        Self::SeekBackward,
+        Self::SeekForward,
+        Self::SeekBackwardLarge,
+        Self::SeekForwardLarge,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::SpeedDown,
+        Self::SpeedUp,
+        Self::ResetSpeed,
+        Self::Restart,
+        Self::Fullscreen,
+    ];
+
+    /// Fluent localization key describing this shortcut action.
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::PlayPause => "shortcut_play_pause",
+            Self::SeekBackward => "shortcut_seek_backward",
+            Self::SeekForward => "shortcut_seek_forward",
+            Self::SeekBackwardLarge => "shortcut_seek_backward_large",
+            Self::SeekForwardLarge => "shortcut_seek_forward_large",
+            Self::VolumeUp => "shortcut_volume_up",
+            Self::VolumeDown => "shortcut_volume_down",
+            Self::SpeedDown => "shortcut_speed_down",
+            Self::SpeedUp => "shortcut_speed_up",
+            Self::ResetSpeed => "shortcut_reset_speed",
+            Self::Restart => "shortcut_restart",
+            Self::Fullscreen => "shortcut_fullscreen",
+        }
     }
 }
 
@@ -289,6 +381,49 @@ pub enum ShortcutAction {
 }
 
 impl Keymap {
+    /// Read the key chord currently assigned to `binding`.
+    pub fn get(&self, binding: ShortcutBinding) -> Option<KeyChord> {
+        match binding {
+            ShortcutBinding::PlayPause => Some(self.play_pause),
+            ShortcutBinding::SeekBackward => Some(self.seek_backward),
+            ShortcutBinding::SeekForward => Some(self.seek_forward),
+            ShortcutBinding::SeekBackwardLarge => Some(self.seek_backward_large),
+            ShortcutBinding::SeekForwardLarge => Some(self.seek_forward_large),
+            ShortcutBinding::VolumeUp => Some(self.volume_up),
+            ShortcutBinding::VolumeDown => Some(self.volume_down),
+            ShortcutBinding::SpeedDown => Some(self.speed_down),
+            ShortcutBinding::SpeedUp => Some(self.speed_up),
+            ShortcutBinding::ResetSpeed => Some(self.reset_speed),
+            ShortcutBinding::Restart => Some(self.restart),
+            ShortcutBinding::Fullscreen => self.fullscreen,
+        }
+    }
+
+    /// Update the key chord assigned to `binding`. Passing `None` unassigns
+    /// optional bindings such as fullscreen.
+    pub fn set(&mut self, binding: ShortcutBinding, chord: Option<KeyChord>) {
+        match (binding, chord) {
+            (ShortcutBinding::Fullscreen, value) => self.fullscreen = value,
+            (ShortcutBinding::PlayPause, Some(c)) => self.play_pause = c,
+            (ShortcutBinding::SeekBackward, Some(c)) => self.seek_backward = c,
+            (ShortcutBinding::SeekForward, Some(c)) => self.seek_forward = c,
+            (ShortcutBinding::SeekBackwardLarge, Some(c)) => self.seek_backward_large = c,
+            (ShortcutBinding::SeekForwardLarge, Some(c)) => self.seek_forward_large = c,
+            (ShortcutBinding::VolumeUp, Some(c)) => self.volume_up = c,
+            (ShortcutBinding::VolumeDown, Some(c)) => self.volume_down = c,
+            (ShortcutBinding::SpeedDown, Some(c)) => self.speed_down = c,
+            (ShortcutBinding::SpeedUp, Some(c)) => self.speed_up = c,
+            (ShortcutBinding::ResetSpeed, Some(c)) => self.reset_speed = c,
+            (ShortcutBinding::Restart, Some(c)) => self.restart = c,
+            (_, None) => {}
+        }
+    }
+
+    /// Restore all bindings to [`Keymap::default`].
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Resolve a logical key and shift state to a playback action. Repeat
     /// events are ignored for toggle-like actions but allowed for seek,
     /// volume and speed changes.
@@ -450,6 +585,22 @@ pub const SEEK_STEP_LARGE: Duration = Duration::from_secs(30);
 /// Change in normalized volume for a single keyboard step.
 pub const VOLUME_STEP: f32 = 0.05;
 
+/// Minimum supported playback speed multiplier.
+pub const MIN_SPEED: f32 = 0.25;
+/// Maximum supported playback speed multiplier.
+pub const MAX_SPEED: f32 = 4.0;
+/// Step size used by continuous speed sliders.
+pub const SPEED_STEP: f32 = 0.05;
+
+/// Clamp a playback speed to `[MIN_SPEED, MAX_SPEED]`, rounding to two decimal
+/// places. Non-finite values fall back to `1.0`.
+pub fn clamp_speed(rate: f32) -> f32 {
+    if !rate.is_finite() {
+        return 1.0;
+    }
+    ((rate.clamp(MIN_SPEED, MAX_SPEED) * 100.0).round()) / 100.0
+}
+
 /// Playback rates offered by the built-in speed picker.
 pub const SPEEDS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
@@ -488,7 +639,10 @@ impl Speed {
 
 impl fmt::Display for Speed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}×", self.0)
+        let rounded = (self.0 * 100.0).round() / 100.0;
+        let formatted = format!("{rounded:.2}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        write!(f, "{trimmed}×")
     }
 }
 
@@ -539,6 +693,12 @@ pub struct Controls {
     pub picture_in_picture: bool,
     /// Show the statistics toggle.
     pub stats: bool,
+    /// Show the settings panel button (continuous speed, options, shortcuts).
+    pub settings: bool,
+    /// Show timestamp, chapter, and thumbnail preview when hovering the seek bar.
+    pub hover_preview: bool,
+    /// Enable touch gestures (tap, double-tap seek, swipe seek/volume).
+    pub touch_gestures: bool,
     /// Edge of the video used for the control bar.
     pub position: ControlPosition,
     /// Whether the volume slider is inline or in a popup.
@@ -571,6 +731,9 @@ impl Default for Controls {
             fullscreen: false,
             picture_in_picture: false,
             stats: false,
+            settings: true,
+            hover_preview: true,
+            touch_gestures: true,
             position: ControlPosition::Bottom,
             volume_style: VolumeStyle::Inline,
             animate: false,
@@ -678,6 +841,24 @@ impl Controls {
     /// Set visibility of the picture-in-picture button.
     pub fn with_picture_in_picture(mut self, visible: bool) -> Self {
         self.picture_in_picture = visible;
+        self
+    }
+
+    /// Set visibility of the settings panel button.
+    pub fn with_settings(mut self, visible: bool) -> Self {
+        self.settings = visible;
+        self
+    }
+
+    /// Enable or disable timeline hover preview (timestamp, chapter, and thumbnail).
+    pub fn with_hover_preview(mut self, enabled: bool) -> Self {
+        self.hover_preview = enabled;
+        self
+    }
+
+    /// Enable or disable touch gestures on the video surface.
+    pub fn with_touch_gestures(mut self, enabled: bool) -> Self {
+        self.touch_gestures = enabled;
         self
     }
 
@@ -816,6 +997,41 @@ mod tests {
         assert_eq!(adjacent_speed(0.25, false), None);
         assert_eq!(Speed(1.0).to_string(), "1×");
         assert_eq!(Speed(1.25).to_string(), "1.25×");
+        assert_eq!(Speed(1.1000001).to_string(), "1.1×");
+        assert_eq!(Speed(1.35).to_string(), "1.35×");
+        assert_eq!(clamp_speed(0.1), MIN_SPEED);
+        assert_eq!(clamp_speed(8.0), MAX_SPEED);
+        assert_eq!(clamp_speed(f32::NAN), 1.0);
+        assert_eq!(clamp_speed(1.153), 1.15);
+    }
+
+    #[test]
+    fn keymap_get_set_reset_and_display() {
+        let mut keymap = Keymap::default();
+        assert_eq!(
+            keymap.get(ShortcutBinding::PlayPause).unwrap().to_string(),
+            "Space"
+        );
+        assert_eq!(
+            keymap
+                .get(ShortcutBinding::SeekForwardLarge)
+                .unwrap()
+                .to_string(),
+            "Shift+→"
+        );
+        keymap.set(
+            ShortcutBinding::PlayPause,
+            Some(KeyChord::new(KeyCode::Character('k'))),
+        );
+        assert_eq!(
+            keymap.get(ShortcutBinding::PlayPause).unwrap().to_string(),
+            "K"
+        );
+        keymap.set(ShortcutBinding::Fullscreen, None);
+        assert_eq!(keymap.get(ShortcutBinding::Fullscreen), None);
+        keymap.reset();
+        assert_eq!(keymap, Keymap::default());
+        assert_eq!(ShortcutBinding::ALL.len(), 12);
     }
 
     #[test]

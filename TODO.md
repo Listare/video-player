@@ -71,13 +71,13 @@
 - [x] 增加性能基准、回归阈值及字幕和媒体输入的模糊测试。
 - [x] 更新 [README](README.md)，移除失效的 hooks 文档引用，增加 [更新日志](CHANGELOG.md)，声明根 crate 最低 Rust 1.95。
 - [x] 支持关闭默认音频输出依赖，使用 pkg-config 时检查 FFmpeg 库主版本。
-- [ ] 增加设置面板、连续倍速调节、快捷键配置和进度条悬停预览。
-- [ ] 补齐触屏手势、无障碍操作和 iced 中文字体回退验证。
-- [ ] 评估 Android、iOS、WASM 支持。Web 应使用 WebCodecs 之类的 API 而非 Ffmpeg
+- [x] 增加设置面板、连续倍速调节、快捷键配置和进度条悬停预览。
+- [x] 补齐触屏手势、无障碍操作和 iced 中文字体回退验证。
+- [x] 评估 Android、iOS、WASM 支持。Web 应使用 WebCodecs 之类的 API 而非 Ffmpeg（见 [平台支持评估](docs/platform-evaluation.md)）。
 
 ## 暂缓平台
 
-按当前约定，macOS 和 ARM Linux 暂不支持，已在 README 标明。有实机后再安排 macOS VideoToolbox 与 Metal 互操作、ARM Linux 构建及硬解验证。
+按当前约定，macOS 和 ARM Linux 暂不支持，已在 README 标明；有实机后再安排 macOS VideoToolbox 与 Metal 互操作、ARM Linux 构建及硬解验证。移动端（Android、iOS）与 Web（WASM）暂时不做。
 
 ## 最近一次本地验证
 
@@ -88,6 +88,7 @@
 - [x] wgpu 27 和 30 通过已知 PQ 灰阶的 SDR、10 位直通和 ICC 渲染对照。ALSA 虚拟设备通过 5.1 和 7.1 输出协商。
 - [x] 两个 wgpu 版本均通过慢打开取消、HTTP 截断后遇到 503 再恢复、虚拟音频输出切换与失败回滚测试。
 - [x] 格式、Clippy、无默认音频的双 GUI 构建检查通过。
+- [x] 工作区全功能库测试（含触屏手势、快捷键编辑、连续倍速、缩略图预览及 egui/iced 中文字体回退验证）和文档测试全部通过。
 - [x] [物理 GPU 测试](scripts/test-gpu.py) 在 Intel Iris Xe 上通过两版 wgpu 的 VA-API NV12、P010 零拷贝及回退。Intel Iris Xe 和 NVIDIA MX450 均通过 Vulkan 回退。Windows MSVC 目标通过测试代码编译检查。
 - [x] [性能基准](scripts/bench.py) 通过 5 项耗时上限和同机对照，收紧阈值可触发失败。[字幕和媒体输入模糊测试](scripts/test-fuzz.sh) 各运行 10000 次通过。
 - [ ] 在有 Vulkan Video 扩展的 Linux 显卡上验证零拷贝。本机两块显卡均未提供所需扩展。

@@ -12,10 +12,11 @@ use unic_langid::LanguageIdentifier;
 
 use crate::{icons::IconCache, widget::VideoWidget};
 use video_player_ui::{
-    self as config, ControlPosition, Controls, Icon, InitialState, KeyCode, Localizer,
-    OverlayColors, Palette, PlaybackBackend, PlaybackEvent, PlaybackState, PlaybackStatusKind,
-    PlayerAction, PlayerTheme, ShortcutAction, Speed, VolumeStyle, control::PlaybackController,
-    format_time,
+    self as config, ControlPosition, Controls, Icon, InitialState, KeyChord, KeyCode, Localizer,
+    MAX_SPEED, MIN_SPEED, OverlayColors, Palette, PlaybackBackend, PlaybackEvent, PlaybackState,
+    PlaybackStatusKind, PlayerAction, PlayerTheme, PreviewProvider, SEEK_STEP, SPEED_STEP,
+    ShortcutAction, ShortcutBinding, Speed, TouchAction, TouchFeedback, TouchGestureRecognizer,
+    TouchPhase, VolumeStyle, chapter_at, control::PlaybackController, format_time,
 };
 
 type ExtraControls = Box<dyn FnMut(&mut egui::Ui, &mut Player)>;
@@ -394,6 +395,13 @@ impl VideoPlayerBuilder {
             localizer: Localizer::new(language),
             icons: IconCache::default(),
             show_stats: false,
+            show_settings: false,
+            rebinding: None,
+            preview: None,
+            preview_texture: None,
+            touch: TouchGestureRecognizer::new(),
+            touch_controls_visible: false,
+            a11y_status: None,
             extra_controls,
             extra_controls_with_state,
             action_hook,
@@ -426,6 +434,13 @@ pub struct VideoPlayer {
     localizer: Localizer,
     icons: IconCache,
     show_stats: bool,
+    show_settings: bool,
+    rebinding: Option<ShortcutBinding>,
+    preview: Option<PreviewProvider>,
+    preview_texture: Option<(Duration, egui::TextureHandle)>,
+    touch: TouchGestureRecognizer,
+    touch_controls_visible: bool,
+    a11y_status: Option<String>,
     extra_controls: Option<ExtraControls>,
     extra_controls_with_state: Option<ExtraControlsWithState>,
     action_hook: Option<ActionHook>,
@@ -544,6 +559,24 @@ impl VideoPlayer {
     /// Edit the control bar and keyboard bindings for subsequent draws.
     pub fn controls_mut(&mut self) -> &mut Controls {
         &mut self.controls
+    }
+
+    /// Whether the built-in settings panel is currently open.
+    pub fn settings_open(&self) -> bool {
+        self.show_settings
+    }
+
+    /// Open or close the built-in settings panel.
+    pub fn set_settings_open(&mut self, open: bool) {
+        self.show_settings = open;
+        if !open {
+            self.rebinding = None;
+        }
+    }
+
+    /// Latest accessible status announcement for screen readers or host UIs.
+    pub fn accessibility_status(&self) -> Option<&str> {
+        self.a11y_status.as_deref()
     }
 
     /// Read playback and buffering statistics once the source is open.
@@ -837,6 +870,9 @@ impl VideoPlayer {
         self.controller = controller;
         self.widget.clear_frame();
         self.show_stats = false;
+        self.preview = None;
+        self.preview_texture = None;
+        self.touch.reset();
         Ok(())
     }
 
@@ -900,6 +936,9 @@ impl VideoPlayer {
         self.controller = controller;
         self.widget.clear_frame();
         self.show_stats = false;
+        self.preview = None;
+        self.preview_texture = None;
+        self.touch.reset();
         Ok(())
     }
 
@@ -999,7 +1038,7 @@ impl VideoPlayer {
         let localizer = self.localizer.clone();
         ui.painter().rect_filled(rect, 0.0, color32(pal.video));
 
-        if self.controls.shortcuts {
+        if self.controls.shortcuts || self.rebinding.is_some() || self.show_settings {
             self.handle_shortcuts(ui);
         }
         self.widget.paint(ui, rect);
@@ -1125,6 +1164,7 @@ impl VideoPlayer {
                 self.stats_overlay(ui, rect);
             }
 
+            let mut settings_rect = None;
             if self.controls.enabled
                 && self.player.is_some()
                 && rect.width() > 0.0
@@ -1136,6 +1176,8 @@ impl VideoPlayer {
                     .pointer_hover_pos()
                     .is_some_and(|position| rect.contains(position));
                 let visible = !self.controls.auto_hide
+                    || self.show_settings
+                    || self.touch_controls_visible
                     || response.hovered()
                     || pointer_inside
                     || pointer_down
@@ -1154,6 +1196,14 @@ impl VideoPlayer {
                 if alpha > 0.001 {
                     bar_rect = self.controls_ui(ui, rect, alpha);
                 }
+                if self.show_settings && self.controls.settings {
+                    settings_rect = Some(self.settings_panel(ui, rect, bar_rect));
+                }
+            }
+
+            if self.controls.touch_gestures && self.player.is_some() {
+                self.handle_touch(ui, rect, bar_rect, settings_rect);
+                self.paint_touch_feedback(ui, rect);
             }
         } else {
             let mut child = centered_child(ui, rect);
@@ -1170,12 +1220,21 @@ impl VideoPlayer {
             let in_bar = bar_rect
                 .zip(click_pos)
                 .is_some_and(|(bar, position)| bar.contains(position));
-            if response.double_clicked() && self.controls.fullscreen && !in_bar {
+            if response.double_clicked()
+                && self.controls.fullscreen
+                && !in_bar
+                && !self.show_settings
+            {
                 let handled = self.action(ui.ctx(), PlayerAction::ToggleFullscreen);
                 let _ = handled;
-            } else if response.clicked() && !in_bar {
+            } else if response.clicked() && !in_bar && !self.show_settings {
                 let _ = self.toggle_play();
             }
+        }
+
+        let preview_updated = self.preview.as_mut().is_some_and(PreviewProvider::poll);
+        if preview_updated {
+            ui.ctx().request_repaint();
         }
 
         if self.needs_tick() {
@@ -1218,6 +1277,7 @@ impl VideoPlayer {
             || controls.fullscreen
             || controls.picture_in_picture
             || controls.stats
+            || controls.settings
             || self.extra_controls.is_some()
             || self.extra_controls_with_state.is_some()
             || time_in_bottom;
@@ -1281,6 +1341,7 @@ impl VideoPlayer {
         if show_seek {
             self.seek_row(
                 &mut bar,
+                rect,
                 duration.expect("seek row needs a duration"),
                 &controls,
             );
@@ -1291,11 +1352,18 @@ impl VideoPlayer {
         Some(bar_rect)
     }
 
-    fn seek_row(&mut self, ui: &mut egui::Ui, duration: Duration, controls: &Controls) {
+    fn seek_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        video_rect: egui::Rect,
+        duration: Duration,
+        controls: &Controls,
+    ) {
         let Some(state) = self.state() else {
             return;
         };
         let overlay = self.overlay;
+        let localizer = self.localizer.clone();
         let scale = controls.scale;
         ui.horizontal(|ui| {
             let position = self
@@ -1317,6 +1385,18 @@ impl VideoPlayer {
                 egui::vec2(width, 18.0 * scale),
                 egui::Slider::new(&mut seconds, 0.0..=duration.as_secs_f64()).show_value(false),
             );
+            response.widget_info(|| {
+                egui::WidgetInfo::slider(
+                    true,
+                    seconds,
+                    format!(
+                        "{}: {} / {}",
+                        localizer.text("seek"),
+                        format_time(position),
+                        format_time(duration)
+                    ),
+                )
+            });
             // Buffered range indicator along the bottom of the timeline.
             let buffered_end = position.saturating_add(state.video_buffered).min(duration);
             let fraction = if duration.as_secs_f64() > 0.0 {
@@ -1340,12 +1420,36 @@ impl VideoPlayer {
                     ),
                 );
             }
+            if controls.hover_preview
+                && (response.hovered() || response.dragged())
+                && response.rect.width() > 1.0
+                && let Some(pointer) = ui.ctx().pointer_hover_pos()
+            {
+                let frac = ((pointer.x - response.rect.left()) / response.rect.width())
+                    .clamp(0.0, 1.0) as f64;
+                let hover_time = Duration::from_secs_f64(frac * duration.as_secs_f64());
+                self.paint_seek_preview(
+                    ui,
+                    video_rect,
+                    response.rect,
+                    pointer.x,
+                    hover_time,
+                    duration,
+                    scale,
+                );
+            }
             if response.dragged() {
                 self.controller.set_scrub(Some(seconds as f32));
             }
             if (response.changed() && !response.dragged()) || response.drag_stopped() {
                 let _ = self.controller.take_scrub();
-                let _ = self.seek(Duration::from_secs_f64(seconds.min(duration.as_secs_f64())));
+                let target = Duration::from_secs_f64(seconds.min(duration.as_secs_f64()));
+                let _ = self.seek(target);
+                self.a11y_status = Some(format!(
+                    "{}: {}",
+                    localizer.text("seek"),
+                    format_time(target)
+                ));
             }
             if let Some(time) = time {
                 ui.label(
@@ -1355,6 +1459,136 @@ impl VideoPlayer {
                 );
             }
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_seek_preview(
+        &mut self,
+        ui: &egui::Ui,
+        video_rect: egui::Rect,
+        slider_rect: egui::Rect,
+        hover_x: f32,
+        hover_time: Duration,
+        duration: Duration,
+        scale: f32,
+    ) {
+        let overlay = self.overlay;
+        if self.preview.is_none()
+            && let Some(source) = self.source.as_ref()
+        {
+            self.preview =
+                PreviewProvider::new(&source.request.source, &source.request.media, duration);
+        }
+        let thumb_tex = if let Some(provider) = self.preview.as_mut()
+            && let Some(frame) = provider.request(hover_time)
+        {
+            let needs_upload = self
+                .preview_texture
+                .as_ref()
+                .is_none_or(|(ts, _)| *ts != frame.timestamp);
+            if needs_upload {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                let handle = ui.ctx().load_texture(
+                    "video-player-seek-preview",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.preview_texture = Some((frame.timestamp, handle));
+            }
+            self.preview_texture
+                .as_ref()
+                .map(|(_, h)| (h.id(), egui::vec2(frame.width as f32, frame.height as f32)))
+        } else {
+            None
+        };
+
+        let chapter = self
+            .player
+            .as_ref()
+            .and_then(|p| chapter_at(&p.video_info().chapters, hover_time))
+            .map(str::to_owned);
+        let time_label = format_time(hover_time);
+
+        let pad = 6.0 * scale;
+        let thumb_size = thumb_tex.map(|(_, s)| {
+            let max_w = 160.0 * scale;
+            let ratio = (max_w / s.x.max(1.0)).min(1.0);
+            egui::vec2(s.x * ratio, s.y * ratio)
+        });
+        let text_w = time_label
+            .chars()
+            .count()
+            .max(chapter.as_ref().map_or(0, |c| c.chars().count().min(28)))
+            as f32
+            * 7.0
+            * scale;
+        let card_w = thumb_size.map_or(0.0, |s| s.x).max(text_w) + pad * 2.0;
+        let mut card_h = pad * 2.0 + 16.0 * scale;
+        if let Some(s) = thumb_size {
+            card_h += s.y + 4.0 * scale;
+        }
+        if chapter.is_some() {
+            card_h += 15.0 * scale;
+        }
+
+        let center_x = hover_x.clamp(
+            video_rect.left() + card_w * 0.5 + 4.0,
+            (video_rect.right() - card_w * 0.5 - 4.0).max(video_rect.left() + card_w * 0.5),
+        );
+        let y_top = if slider_rect.top() - card_h - 8.0 * scale >= video_rect.top() {
+            slider_rect.top() - card_h - 8.0 * scale
+        } else {
+            slider_rect.bottom() + 8.0 * scale
+        };
+        let card = egui::Rect::from_min_size(
+            egui::pos2(center_x - card_w * 0.5, y_top),
+            egui::vec2(card_w, card_h),
+        );
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.scope_id().with("seek-preview"),
+        ));
+        painter.rect_filled(card, egui::CornerRadius::same(6), color32(overlay.bg));
+        painter.rect_stroke(
+            card,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0, color32(overlay.line)),
+            egui::StrokeKind::Inside,
+        );
+        let mut cursor_y = card.top() + pad;
+        if let (Some((tex_id, _)), Some(size)) = (thumb_tex, thumb_size) {
+            let img_rect = egui::Rect::from_min_size(
+                egui::pos2(card.center().x - size.x * 0.5, cursor_y),
+                size,
+            );
+            painter.image(
+                tex_id,
+                img_rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            cursor_y += size.y + 4.0 * scale;
+        }
+        painter.text(
+            egui::pos2(card.center().x, cursor_y + 7.0 * scale),
+            egui::Align2::CENTER_CENTER,
+            time_label,
+            egui::FontId::proportional(12.0 * scale),
+            color32(overlay.text),
+        );
+        if let Some(title) = chapter {
+            cursor_y += 16.0 * scale;
+            painter.text(
+                egui::pos2(card.center().x, cursor_y + 6.0 * scale),
+                egui::Align2::CENTER_CENTER,
+                title,
+                egui::FontId::proportional(11.0 * scale),
+                color32(overlay.dim),
+            );
+        }
     }
 
     fn bottom_row(
@@ -1429,6 +1663,17 @@ impl VideoPlayer {
                             egui::vec2(84.0 * scale, 16.0 * scale),
                             egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
                         );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::slider(
+                                true,
+                                (volume * 100.0) as f64,
+                                format!(
+                                    "{} {}%",
+                                    localizer.text("volume"),
+                                    (volume * 100.0).round()
+                                ),
+                            )
+                        });
                         if response.changed() {
                             let _ = self.set_volume(volume);
                         }
@@ -1523,6 +1768,21 @@ impl VideoPlayer {
                     let ctx = ui.ctx().clone();
                     let _ = self.action(&ctx, PlayerAction::TogglePictureInPicture);
                 }
+                if controls.settings
+                    && icon_button(
+                        ui,
+                        &mut self.icons,
+                        Icon::Settings,
+                        Some(&localizer.text("settings")),
+                        &overlay,
+                        scale,
+                    )
+                {
+                    self.show_settings = !self.show_settings;
+                    if !self.show_settings {
+                        self.rebinding = None;
+                    }
+                }
                 if controls.stats
                     && icon_button(
                         ui,
@@ -1593,11 +1853,31 @@ impl VideoPlayer {
                         });
                 }
                 if controls.speed {
-                    let speed = self.player.as_ref().map_or(1.0, Session::speed);
+                    let mut speed = self.player.as_ref().map_or(1.0, Session::speed);
                     egui::ComboBox::from_id_salt(ui.scope_id().with("video-player-speed"))
                         .selected_text(Speed(speed).to_string())
                         .width(68.0 * scale)
                         .show_ui(ui, |ui| {
+                            let slider_resp = ui.add(
+                                egui::Slider::new(&mut speed, MIN_SPEED..=MAX_SPEED)
+                                    .step_by(SPEED_STEP as f64)
+                                    .suffix("×"),
+                            );
+                            slider_resp.widget_info(|| {
+                                egui::WidgetInfo::slider(
+                                    true,
+                                    speed as f64,
+                                    format!(
+                                        "{}: {}",
+                                        localizer.text("playback_speed"),
+                                        Speed(speed)
+                                    ),
+                                )
+                            });
+                            if slider_resp.changed() {
+                                let _ = self.set_speed(speed);
+                            }
+                            ui.separator();
                             for option in Speed::ALL {
                                 if ui
                                     .selectable_label(
@@ -1716,12 +1996,314 @@ impl VideoPlayer {
         }
     }
 
+    fn settings_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        bar_rect: Option<egui::Rect>,
+    ) -> egui::Rect {
+        let overlay = self.overlay;
+        let pal = self.palette;
+        let localizer = self.localizer.clone();
+        let scale = self.controls.scale;
+        let panel_w = (320.0 * scale).min((rect.width() - 16.0).max(200.0));
+        let max_h = (rect.height() - bar_rect.map_or(0.0, |b| b.height()) - 24.0).max(160.0);
+        let panel_h = (360.0 * scale).min(max_h);
+        let right = rect.right() - 8.0 * scale;
+        let top = match self.controls.position {
+            ControlPosition::Bottom => {
+                let bottom = bar_rect.map_or(rect.bottom(), |b| b.top()) - 8.0 * scale;
+                (bottom - panel_h).max(rect.top() + 8.0)
+            }
+            ControlPosition::Top => bar_rect.map_or(rect.top(), |b| b.bottom()) + 8.0 * scale,
+        };
+        let panel_rect = egui::Rect::from_min_size(
+            egui::pos2((right - panel_w).max(rect.left() + 8.0), top),
+            egui::vec2(panel_w, panel_h),
+        );
+        ui.painter()
+            .rect_filled(panel_rect, egui::CornerRadius::same(8), color32(overlay.bg));
+        ui.painter().rect_stroke(
+            panel_rect,
+            egui::CornerRadius::same(8),
+            egui::Stroke::new(1.0, color32(overlay.line)),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner = panel_rect.shrink(10.0 * scale);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let mut visuals = egui::Visuals::dark();
+        visuals.override_text_color = Some(color32(overlay.text));
+        visuals.selection.bg_fill = color32(pal.accent);
+        visuals.selection.stroke = egui::Stroke::new(1.0, color32(pal.on_accent));
+        child.style_mut().visuals = visuals;
+
+        child.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(localizer.text("settings"))
+                    .size(14.0 * scale)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close = ui.button(localizer.text("close"));
+                close.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, localizer.text("close"))
+                });
+                if close.clicked() {
+                    self.show_settings = false;
+                    self.rebinding = None;
+                }
+            });
+        });
+        child.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt(ui.scope_id().with("settings-scroll"))
+            .show(&mut child, |ui| {
+                // Continuous playback speed section.
+                let mut speed = self.player.as_ref().map_or(1.0, Session::speed);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            localizer.text("playback_speed"),
+                            Speed(speed)
+                        ))
+                        .size(12.0 * scale),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(localizer.text("reset_speed")).clicked() {
+                            let _ = self.set_speed(1.0);
+                            speed = 1.0;
+                        }
+                    });
+                });
+                let speed_slider = sized_slider(
+                    ui,
+                    egui::vec2((ui.available_width() - 4.0).max(120.0), 18.0 * scale),
+                    egui::Slider::new(&mut speed, MIN_SPEED..=MAX_SPEED)
+                        .step_by(SPEED_STEP as f64)
+                        .show_value(false),
+                );
+                speed_slider.widget_info(|| {
+                    egui::WidgetInfo::slider(
+                        true,
+                        speed as f64,
+                        format!("{}: {}", localizer.text("playback_speed"), Speed(speed)),
+                    )
+                });
+                if speed_slider.changed() {
+                    let _ = self.set_speed(speed);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for preset in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+                        let active = (speed - preset).abs() < 1e-3;
+                        if ui
+                            .selectable_label(active, Speed(preset).to_string())
+                            .clicked()
+                        {
+                            let _ = self.set_speed(preset);
+                        }
+                    }
+                });
+
+                ui.add_space(6.0 * scale);
+                ui.separator();
+
+                // Interface options.
+                ui.checkbox(
+                    &mut self.controls.auto_hide,
+                    localizer.text("auto_hide_controls"),
+                );
+                ui.checkbox(
+                    &mut self.controls.hover_preview,
+                    localizer.text("hover_preview"),
+                );
+                ui.checkbox(
+                    &mut self.controls.touch_gestures,
+                    localizer.text("touch_gestures"),
+                );
+                ui.checkbox(
+                    &mut self.controls.shortcuts,
+                    localizer.text("shortcuts_enabled"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {:.0}%",
+                            localizer.text("control_scale"),
+                            self.controls.scale * 100.0
+                        ))
+                        .size(12.0 * scale),
+                    );
+                    let mut next_scale = self.controls.scale;
+                    if sized_slider(
+                        ui,
+                        egui::vec2(100.0 * scale, 16.0 * scale),
+                        egui::Slider::new(&mut next_scale, 0.75..=1.5)
+                            .step_by(0.05)
+                            .show_value(false),
+                    )
+                    .changed()
+                    {
+                        self.controls.scale = next_scale.clamp(0.5, 2.5);
+                    }
+                });
+
+                ui.add_space(6.0 * scale);
+                ui.separator();
+
+                // Keyboard shortcut configuration.
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(localizer.text("shortcuts"))
+                            .size(13.0 * scale)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(localizer.text("reset_shortcuts")).clicked() {
+                            self.controls.keymap.reset();
+                            self.rebinding = None;
+                        }
+                    });
+                });
+                for binding in ShortcutBinding::ALL {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(localizer.text(binding.label_key()))
+                                .size(12.0 * scale),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let capturing = self.rebinding == Some(binding);
+                            let label = if capturing {
+                                localizer.text("press_key")
+                            } else {
+                                self.controls.keymap.get(binding).map_or_else(
+                                    || localizer.text("shortcut_unassigned"),
+                                    |chord| chord.to_string(),
+                                )
+                            };
+                            let btn = ui.selectable_label(capturing, label);
+                            if btn.clicked() {
+                                self.rebinding = if capturing { None } else { Some(binding) };
+                            }
+                        });
+                    });
+                }
+            });
+
+        panel_rect
+    }
+
+    fn handle_touch(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        bar_rect: Option<egui::Rect>,
+        settings_rect: Option<egui::Rect>,
+    ) {
+        let events = ui.ctx().input(|input| input.events.clone());
+        let volume = if self.muted() {
+            0.0
+        } else {
+            self.player.as_ref().map_or(1.0, Session::volume)
+        };
+        let size = (rect.width(), rect.height());
+        for event in events {
+            let egui::Event::Touch { id, phase, pos, .. } = event else {
+                continue;
+            };
+            if matches!(phase, egui::TouchPhase::Start)
+                && (!rect.contains(pos)
+                    || bar_rect.is_some_and(|b| b.contains(pos))
+                    || settings_rect.is_some_and(|s| s.contains(pos)))
+            {
+                continue;
+            }
+            let mapped_phase = match phase {
+                egui::TouchPhase::Start => TouchPhase::Start,
+                egui::TouchPhase::Move => TouchPhase::Move,
+                egui::TouchPhase::End => TouchPhase::End,
+                egui::TouchPhase::Cancel => TouchPhase::Cancel,
+            };
+            let rel = (pos.x - rect.left(), pos.y - rect.top());
+            if let Some(action) = self.touch.on_touch(id.0, mapped_phase, rel, size, volume) {
+                match action {
+                    TouchAction::Tap => {
+                        if self.controls.auto_hide {
+                            self.touch_controls_visible = !self.touch_controls_visible;
+                        } else {
+                            let _ = self.toggle_play();
+                        }
+                    }
+                    TouchAction::DoubleTapLeft => {
+                        let _ = self.seek_by(-(SEEK_STEP.as_secs() as i64));
+                    }
+                    TouchAction::DoubleTapRight => {
+                        let _ = self.seek_by(SEEK_STEP.as_secs() as i64);
+                    }
+                    TouchAction::DoubleTapCenter => {
+                        let _ = self.toggle_play();
+                    }
+                    TouchAction::SeekDelta(seconds) => {
+                        let _ = self.seek_by(seconds);
+                    }
+                    TouchAction::SetVolume(vol) => {
+                        let _ = self.set_volume(vol);
+                    }
+                }
+            }
+        }
+    }
+
+    fn paint_touch_feedback(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let Some(feedback) = self.touch.feedback() else {
+            return;
+        };
+        let label = match feedback {
+            TouchFeedback::SeekDelta(seconds) => {
+                if seconds >= 0 {
+                    format!("+{seconds}s")
+                } else {
+                    format!("{seconds}s")
+                }
+            }
+            TouchFeedback::Volume(volume) => {
+                format!(
+                    "{}: {:.0}%",
+                    self.localizer.text("volume"),
+                    volume.clamp(0.0, 1.0) * 100.0
+                )
+            }
+        };
+        let scale = self.controls.scale;
+        let pill = egui::Rect::from_center_size(
+            rect.center(),
+            egui::vec2(
+                (label.chars().count() as f32 * 9.0 + 28.0) * scale,
+                34.0 * scale,
+            ),
+        );
+        ui.painter()
+            .rect_filled(pill, egui::CornerRadius::same(8), color32(self.overlay.bg));
+        ui.painter().text(
+            pill.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(14.0 * scale),
+            color32(self.overlay.text),
+        );
+    }
+
     fn handle_shortcuts(&mut self, ui: &egui::Ui) {
-        if ui.ctx().egui_wants_keyboard_input() {
+        if self.rebinding.is_none() && ui.ctx().egui_wants_keyboard_input() {
             return;
         }
         let events = ui.ctx().input(|input| input.events.clone());
-        let keymap = self.controls.keymap.clone();
         for event in events {
             let egui::Event::Key {
                 key,
@@ -1733,10 +2315,34 @@ impl VideoPlayer {
             else {
                 continue;
             };
+            if key == egui::Key::Escape {
+                if self.rebinding.is_some() {
+                    self.rebinding = None;
+                } else if self.show_settings {
+                    self.show_settings = false;
+                }
+                continue;
+            }
+            if let Some(binding) = self.rebinding {
+                if let Some(code) = egui_key_code(key) {
+                    self.controls.keymap.set(
+                        binding,
+                        Some(KeyChord {
+                            key: code,
+                            shift: modifiers.shift,
+                        }),
+                    );
+                    self.rebinding = None;
+                }
+                continue;
+            }
+            if !self.controls.shortcuts {
+                continue;
+            }
             let Some(code) = egui_key_code(key) else {
                 continue;
             };
-            let Some(action) = keymap.action(code, modifiers.shift, repeat) else {
+            let Some(action) = self.controls.keymap.action(code, modifiers.shift, repeat) else {
                 continue;
             };
             match action {
@@ -1838,11 +2444,23 @@ fn icon_button_response(
 ) -> egui::Response {
     let size = 30.0 * scale;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    if let Some(label) = label {
+        let accessible = label.to_owned();
+        response.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone())
+        });
+    }
+    let radius = egui::CornerRadius::same((6.0 * scale).round().clamp(1.0, 255.0) as u8);
     if response.hovered() || response.is_pointer_button_down_on() {
-        ui.painter().rect_filled(
+        ui.painter()
+            .rect_filled(rect, radius, color32(overlay.hover));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
             rect,
-            egui::CornerRadius::same((6.0 * scale).round().clamp(1.0, 255.0) as u8),
-            color32(overlay.hover),
+            radius,
+            egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+            egui::StrokeKind::Inside,
         );
     }
     let icon_rect =

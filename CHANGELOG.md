@@ -2,6 +2,9 @@
 
 ## 未发布
 
+- egui 和 iced 新增设置面板、连续倍速滑块（`0.25×–4×`）、快捷键在线配置与重置、进度条悬停预览（时间戳、章节与本地文件后台缩略图）、触屏手势识别（点击、双击快进退、滑动快进退与调音量）以及无障碍标签和焦点指示。`Controls` 新增 `settings`、`hover_preview` 和 `touch_gestures` 字段。
+- `video-player-iced` 新增 `fonts` 模块，提供 `VIDEO_PLAYER_CJK_FONT` 覆盖与 `cosmic-text` 中文字体回退验证测试。
+- 新增 [Android、iOS 与 WASM (WebCodecs) 平台支持评估](docs/platform-evaluation.md)。
 - 支持显示矩阵镜像、10 位输出、HDR 直通与静态元数据传递。可用 `icc` 启用显示器校正。
 - 支持内嵌位图字幕、跳转字幕预读和可选的 `ass` 字体、样式、定位及动画渲染。
 - 支持 5.1 和 7.1 输出协商。新增 `PlayerOptions.audio_layout`、`PlayerOptions.output`、`InputOptions.display_profile` 与 `Controls.tools`。

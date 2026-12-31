@@ -6,16 +6,17 @@ pub use tools::MediaAction;
 use iced_runtime::{
     Task,
     core::{
-        Color, Element, Length, alignment, border,
+        Color, Element, Event, Length, alignment, border,
         keyboard::{Event as KeyEvent, Key, key::Named},
+        touch,
         window::Mode,
     },
-    futures::{Subscription, keyboard as keyboard_subscription},
+    futures::{Subscription, event as event_subscription, keyboard as keyboard_subscription},
     window,
 };
 use iced_widget::{
-    Column, Row, button, container, hover, mouse_area, pick_list, progress_bar, slider, space,
-    text, tooltip,
+    Column, Row, button, checkbox, container, hover, mouse_area, pick_list, progress_bar, slider,
+    space, text, tooltip,
 };
 use video_player_wgpu_27::{
     Error, HookError, InputOptions, PlaybackInfo, Player, PlayerOptions, PlayerRequest, Session,
@@ -24,11 +25,13 @@ use video_player_wgpu_27::{
 
 use unic_langid::LanguageIdentifier;
 
-use crate::widget::VideoWidget;
+use crate::widget::{PreviewThumbnail, VideoWidget};
 use video_player_ui::{
-    self as config, ControlPosition, Controls, Icon, InitialState, KeyCode, Keymap, Localizer,
-    OverlayColors, Palette, PlaybackBackend, PlaybackEvent, PlaybackState, PlaybackStatusKind,
-    PlayerAction, PlayerTheme, ShortcutAction, Speed, VolumeStyle, control::PlaybackController,
+    self as config, ControlPosition, Controls, Icon, InitialState, KeyChord, KeyCode, Keymap,
+    Localizer, MAX_SPEED, MIN_SPEED, OverlayColors, Palette, PlaybackBackend, PlaybackEvent,
+    PlaybackState, PlaybackStatusKind, PlayerAction, PlayerTheme, PreviewFrame, PreviewProvider,
+    SEEK_STEP, SPEED_STEP, ShortcutAction, ShortcutBinding, Speed, TouchAction, TouchFeedback,
+    TouchGestureRecognizer, TouchPhase, VolumeStyle, chapter_at, control::PlaybackController,
     format_time,
 };
 
@@ -73,6 +76,41 @@ pub enum VideoMessage {
     SelectTrack(crate::Track),
     /// Toggle the playback statistics overlay.
     ToggleStats,
+    /// Show or hide the built-in settings panel.
+    ToggleSettings,
+    /// Begin capturing a key chord for a configurable shortcut.
+    StartRebind(ShortcutBinding),
+    /// Apply a newly captured key chord to the active shortcut binding.
+    RebindKey(KeyChord),
+    /// Cancel key capture or close open overlay panels (settings / tracks).
+    CancelOverlay,
+    /// Restore all keyboard shortcuts to their default bindings.
+    ResetKeymap,
+    /// Toggle automatic control bar hiding.
+    SetAutoHide(bool),
+    /// Toggle timeline hover preview.
+    SetHoverPreview(bool),
+    /// Toggle touch gesture handling.
+    SetTouchGestures(bool),
+    /// Toggle keyboard shortcut handling.
+    SetShortcutsEnabled(bool),
+    /// Adjust control bar scale factor.
+    SetControlScale(f32),
+    /// Pointer moved over the seek bar at a normalized horizontal fraction (`0.0..=1.0`).
+    SeekHover(f32),
+    /// Pointer left the seek bar.
+    SeekHoverExit,
+    /// Forward a touch gesture event on the player surface.
+    Touch {
+        /// Finger identifier.
+        id: u64,
+        /// Touch lifecycle phase.
+        phase: TouchPhase,
+        /// Horizontal coordinate in logical pixels.
+        x: f32,
+        /// Vertical coordinate in logical pixels.
+        y: f32,
+    },
     /// Show or hide the popup volume panel.
     VolumePopup(bool),
     /// Retry the failed source.
@@ -337,6 +375,7 @@ impl VideoPlayerBuilder {
         }
         let localizer = Localizer::new(self.language);
 
+        crate::fonts::install_cjk_font_override();
         Ok(VideoPlayer {
             tools: Default::default(),
             background: self.background,
@@ -359,6 +398,14 @@ impl VideoPlayerBuilder {
             provider_initialized: false,
             show_stats: false,
             show_tracks: false,
+            show_settings: false,
+            rebinding: None,
+            hover_fraction: None,
+            hover_frame: None,
+            preview: None,
+            touch: TouchGestureRecognizer::new(),
+            touch_controls_visible: false,
+            a11y_status: None,
             volume_popup: false,
             fullscreen: false,
         })
@@ -390,6 +437,14 @@ pub struct VideoPlayer {
     provider_initialized: bool,
     show_stats: bool,
     show_tracks: bool,
+    show_settings: bool,
+    rebinding: Option<ShortcutBinding>,
+    hover_fraction: Option<f32>,
+    hover_frame: Option<PreviewFrame>,
+    preview: Option<PreviewProvider>,
+    touch: TouchGestureRecognizer,
+    touch_controls_visible: bool,
+    a11y_status: Option<String>,
     volume_popup: bool,
     fullscreen: bool,
 }
@@ -487,6 +542,24 @@ impl VideoPlayer {
     /// Edit the control bar and keyboard bindings for subsequent draws.
     pub fn controls_mut(&mut self) -> &mut Controls {
         &mut self.controls
+    }
+
+    /// Whether the built-in settings panel is currently open.
+    pub fn settings_open(&self) -> bool {
+        self.show_settings
+    }
+
+    /// Open or close the built-in settings panel.
+    pub fn set_settings_open(&mut self, open: bool) {
+        self.show_settings = open;
+        if !open {
+            self.rebinding = None;
+        }
+    }
+
+    /// Latest accessible status announcement for screen readers or host UIs.
+    pub fn accessibility_status(&self) -> Option<&str> {
+        self.a11y_status.as_deref()
     }
 
     /// The selected built-in theme, independent of any custom palette.
@@ -658,6 +731,12 @@ impl VideoPlayer {
         self.provider_pending = false;
         self.show_stats = false;
         self.show_tracks = false;
+        self.show_settings = false;
+        self.rebinding = None;
+        self.hover_fraction = None;
+        self.hover_frame = None;
+        self.preview = None;
+        self.touch.reset();
         self.volume_popup = false;
         self.try_open()
     }
@@ -790,6 +869,12 @@ impl VideoPlayer {
         self.controller = PlaybackController::new();
         self.show_stats = false;
         self.show_tracks = false;
+        self.show_settings = false;
+        self.rebinding = None;
+        self.hover_fraction = None;
+        self.hover_frame = None;
+        self.preview = None;
+        self.touch.reset();
         self.volume_popup = false;
         self.try_open()
     }
@@ -817,6 +902,12 @@ impl VideoPlayer {
         self.controller = PlaybackController::new();
         self.show_stats = false;
         self.show_tracks = false;
+        self.show_settings = false;
+        self.rebinding = None;
+        self.hover_fraction = None;
+        self.hover_frame = None;
+        self.preview = None;
+        self.touch.reset();
         self.volume_popup = false;
         self.try_open()
     }
@@ -832,6 +923,16 @@ impl VideoPlayer {
             }
             VideoMessage::Tick => {
                 self.tools.poll();
+                if let Some(provider) = self.preview.as_mut()
+                    && provider.poll()
+                    && let Some(fraction) = self.hover_fraction
+                    && let Some(duration) = self.player.as_ref().and_then(Session::duration)
+                {
+                    let target = Duration::from_secs_f64(
+                        (fraction.clamp(0.0, 1.0) as f64) * duration.as_secs_f64(),
+                    );
+                    self.hover_frame = provider.request(target);
+                }
                 self.try_open()?;
                 return self.pump();
             }
@@ -843,6 +944,10 @@ impl VideoPlayer {
             }
             VideoMessage::ToggleTracks => {
                 self.show_tracks = !self.show_tracks;
+                if self.show_tracks {
+                    self.show_settings = false;
+                    self.rebinding = None;
+                }
                 return Ok(());
             }
             VideoMessage::SelectTrack(track) => {
@@ -851,6 +956,155 @@ impl VideoPlayer {
             }
             VideoMessage::ToggleStats => {
                 self.show_stats = !self.show_stats;
+                return Ok(());
+            }
+            VideoMessage::ToggleSettings => {
+                self.show_settings = !self.show_settings;
+                if self.show_settings {
+                    self.show_tracks = false;
+                } else {
+                    self.rebinding = None;
+                }
+                return Ok(());
+            }
+            VideoMessage::StartRebind(binding) => {
+                self.rebinding = if self.rebinding == Some(binding) {
+                    None
+                } else {
+                    Some(binding)
+                };
+                return Ok(());
+            }
+            VideoMessage::RebindKey(chord) => {
+                if let Some(binding) = self.rebinding.take() {
+                    self.controls.keymap.set(binding, Some(chord));
+                }
+                return Ok(());
+            }
+            VideoMessage::CancelOverlay => {
+                if self.rebinding.is_some() {
+                    self.rebinding = None;
+                } else if self.show_settings {
+                    self.show_settings = false;
+                } else if self.show_tracks {
+                    self.show_tracks = false;
+                }
+                return Ok(());
+            }
+            VideoMessage::ResetKeymap => {
+                self.controls.keymap.reset();
+                self.rebinding = None;
+                return Ok(());
+            }
+            VideoMessage::SetAutoHide(enabled) => {
+                self.controls.auto_hide = enabled;
+                return Ok(());
+            }
+            VideoMessage::SetHoverPreview(enabled) => {
+                self.controls.hover_preview = enabled;
+                if !enabled {
+                    self.hover_fraction = None;
+                    self.hover_frame = None;
+                }
+                return Ok(());
+            }
+            VideoMessage::SetTouchGestures(enabled) => {
+                self.controls.touch_gestures = enabled;
+                if !enabled {
+                    self.touch.reset();
+                }
+                return Ok(());
+            }
+            VideoMessage::SetShortcutsEnabled(enabled) => {
+                self.controls.shortcuts = enabled;
+                return Ok(());
+            }
+            VideoMessage::SetControlScale(scale) => {
+                self.controls = self.controls.clone().with_scale(scale);
+                return Ok(());
+            }
+            VideoMessage::SeekHover(fraction) => {
+                if !self.controls.hover_preview || !fraction.is_finite() {
+                    return Ok(());
+                }
+                let fraction = fraction.clamp(0.0, 1.0);
+                self.hover_fraction = Some(fraction);
+                if let Some(duration) = self.player.as_ref().and_then(Session::duration)
+                    && !duration.is_zero()
+                {
+                    if self.preview.is_none()
+                        && let Some(source) = self.source.as_ref()
+                    {
+                        self.preview = PreviewProvider::new(
+                            &source.request.source,
+                            &source.request.media,
+                            duration,
+                        );
+                    }
+                    let target =
+                        Duration::from_secs_f64((fraction as f64) * duration.as_secs_f64());
+                    self.hover_frame = self
+                        .preview
+                        .as_mut()
+                        .and_then(|provider| provider.request(target));
+                }
+                return Ok(());
+            }
+            VideoMessage::SeekHoverExit => {
+                self.hover_fraction = None;
+                self.hover_frame = None;
+                return Ok(());
+            }
+            VideoMessage::Touch { id, phase, x, y } => {
+                if !self.controls.touch_gestures || self.show_settings || self.show_tracks {
+                    return Ok(());
+                }
+                let volume = if self.muted() {
+                    0.0
+                } else {
+                    self.player.as_ref().map_or(1.0, Session::volume)
+                };
+                if let Some(action) = self
+                    .touch
+                    .on_touch(id, phase, (x, y), (960.0, 540.0), volume)
+                {
+                    match action {
+                        TouchAction::Tap => {
+                            if self.controls.auto_hide {
+                                self.touch_controls_visible = !self.touch_controls_visible;
+                            } else if let Some(player) = self.player.as_mut() {
+                                self.controller.toggle_play(player)?;
+                            }
+                        }
+                        TouchAction::DoubleTapLeft => {
+                            if let Some(player) = self.player.as_mut() {
+                                self.controller
+                                    .seek_relative(player, -(SEEK_STEP.as_secs() as i64))?;
+                            }
+                        }
+                        TouchAction::DoubleTapRight => {
+                            if let Some(player) = self.player.as_mut() {
+                                self.controller
+                                    .seek_relative(player, SEEK_STEP.as_secs() as i64)?;
+                            }
+                        }
+                        TouchAction::DoubleTapCenter => {
+                            if let Some(player) = self.player.as_mut() {
+                                self.controller.toggle_play(player)?;
+                            }
+                        }
+                        TouchAction::SeekDelta(seconds) => {
+                            if let Some(player) = self.player.as_mut() {
+                                self.controller.seek_relative(player, seconds)?;
+                            }
+                        }
+                        TouchAction::SetVolume(vol) => {
+                            if let Some(player) = self.player.as_mut() {
+                                self.controller.set_volume(player, vol)?;
+                            }
+                        }
+                    }
+                }
                 return Ok(());
             }
             VideoMessage::VolumePopup(open) => {
@@ -873,6 +1127,19 @@ impl VideoPlayer {
             | VideoMessage::ToggleTracks
             | VideoMessage::SelectTrack(_)
             | VideoMessage::ToggleStats
+            | VideoMessage::ToggleSettings
+            | VideoMessage::StartRebind(_)
+            | VideoMessage::RebindKey(_)
+            | VideoMessage::CancelOverlay
+            | VideoMessage::ResetKeymap
+            | VideoMessage::SetAutoHide(_)
+            | VideoMessage::SetHoverPreview(_)
+            | VideoMessage::SetTouchGestures(_)
+            | VideoMessage::SetShortcutsEnabled(_)
+            | VideoMessage::SetControlScale(_)
+            | VideoMessage::SeekHover(_)
+            | VideoMessage::SeekHoverExit
+            | VideoMessage::Touch { .. }
             | VideoMessage::VolumePopup(_)
             | VideoMessage::Custom(_) => unreachable!(),
             VideoMessage::PlayPause => {
@@ -897,9 +1164,14 @@ impl VideoPlayer {
             }
             VideoMessage::SeekCommit => {
                 if let Some(seconds) = self.controller.take_scrub() {
+                    let target = Duration::from_secs_f32(seconds.max(0.0));
                     let player = &mut *player;
-                    self.controller
-                        .seek(player, Duration::from_secs_f32(seconds.max(0.0)))?;
+                    self.controller.seek(player, target)?;
+                    self.a11y_status = Some(format!(
+                        "{}: {}",
+                        self.localizer.text("seek"),
+                        format_time(target)
+                    ));
                 }
             }
             VideoMessage::SeekRelative(seconds) => {
@@ -944,17 +1216,56 @@ impl VideoPlayer {
                     Some(player) => self.controller.needs_tick(player),
                     None => waiting,
                 });
-        if active || self.tools.export.is_some() {
+        if active || self.tools.export.is_some() || self.hover_fraction.is_some() {
             subscriptions.push(window::frames().map(|_| VideoMessage::Tick));
         }
-        if self.controls.shortcuts && self.controller.error().is_none() {
+        let listen_keys = self.controls.shortcuts
+            || self.rebinding.is_some()
+            || self.show_settings
+            || self.show_tracks;
+        if listen_keys && self.controller.error().is_none() {
             let shortcuts = self.controls.shortcuts;
             let keymap = self.controls.keymap.clone();
+            let capturing = self.rebinding.is_some();
+            let overlay_open = self.show_settings || self.show_tracks;
             subscriptions.push(
                 keyboard_subscription::listen()
-                    .with((shortcuts, keymap))
+                    .with((shortcuts, keymap, capturing, overlay_open))
                     .filter_map(shortcut_filter),
             );
+        }
+        if self.controls.touch_gestures
+            && self.player.is_some()
+            && self.controller.error().is_none()
+        {
+            subscriptions.push(event_subscription::listen_with(|event, status, _id| {
+                if status == iced_runtime::core::event::Status::Captured {
+                    return None;
+                }
+                let Event::Touch(touch_event) = event else {
+                    return None;
+                };
+                let (id, phase, pos) = match touch_event {
+                    touch::Event::FingerPressed { id, position } => {
+                        (id.0, TouchPhase::Start, position)
+                    }
+                    touch::Event::FingerMoved { id, position } => {
+                        (id.0, TouchPhase::Move, position)
+                    }
+                    touch::Event::FingerLifted { id, position } => {
+                        (id.0, TouchPhase::End, position)
+                    }
+                    touch::Event::FingerLost { id, position } => {
+                        (id.0, TouchPhase::Cancel, position)
+                    }
+                };
+                Some(VideoMessage::Touch {
+                    id,
+                    phase,
+                    x: pos.x,
+                    y: pos.y,
+                })
+            }));
         }
         Subscription::batch(subscriptions)
     }
@@ -1177,6 +1488,15 @@ impl VideoPlayer {
                         .padding([62. * self.controls.scale, 8.]),
                 );
             }
+            if self.controls.settings && self.show_settings {
+                base = base.push(self.settings_panel(pal, overlay, &localizer));
+            }
+            if self.controls.hover_preview && self.hover_fraction.is_some() {
+                base = base.push(self.seek_preview_overlay(overlay));
+            }
+            if self.touch.feedback().is_some() {
+                base = base.push(self.touch_feedback_overlay(overlay, &localizer));
+            }
             let controls = self.controls.clone();
             let compact_width = controls.compact_width;
             let controls_layer: Element<'_, VideoMessage, iced_widget::Theme, R> =
@@ -1204,7 +1524,11 @@ impl VideoPlayer {
                 })
                 .into();
 
-            if controls.auto_hide && !self.show_tracks {
+            if controls.auto_hide
+                && !self.show_tracks
+                && !self.show_settings
+                && !self.touch_controls_visible
+            {
                 return hover(base, controls_layer);
             }
             return iced_widget::stack![base, controls_layer]
@@ -1257,13 +1581,37 @@ impl VideoPlayer {
                 .width(Length::Fill);
             let mut timeline: Column<'_, VideoMessage, iced_widget::Theme, R> =
                 Column::new().spacing(0).width(Length::Fill);
-            timeline = timeline.push(
+            let seek_slider: Element<'_, VideoMessage, iced_widget::Theme, R> = if self
+                .controls
+                .hover_preview
+            {
+                iced_widget::responsive(move |size| {
+                    let width = size.width.max(1.0);
+                    mouse_area(
+                        slider(0.0..=end, current, VideoMessage::PreviewSeek)
+                            .width(Length::Fill)
+                            .height(14.0 * scale)
+                            .style(move |theme, status| {
+                                overlay_slider_style(theme, status, pal, overlay)
+                            })
+                            .on_release(VideoMessage::SeekCommit),
+                    )
+                    .on_move(move |pt| VideoMessage::SeekHover((pt.x / width).clamp(0.0, 1.0)))
+                    .on_exit(VideoMessage::SeekHoverExit)
+                    .into()
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(16.0 * scale))
+                .into()
+            } else {
                 slider(0.0..=end, current, VideoMessage::PreviewSeek)
                     .width(Length::Fill)
                     .height(14.0 * scale)
                     .style(move |theme, status| overlay_slider_style(theme, status, pal, overlay))
-                    .on_release(VideoMessage::SeekCommit),
-            );
+                    .on_release(VideoMessage::SeekCommit)
+                    .into()
+            };
+            timeline = timeline.push(seek_slider);
             let buffered_end = state
                 .position
                 .saturating_add(state.video_buffered)
@@ -1449,6 +1797,15 @@ impl VideoPlayer {
                 scale,
             ));
         }
+        if self.controls.settings {
+            bar = bar.push(overlay_control(
+                Icon::Settings,
+                &localizer.text("settings"),
+                Some(VideoMessage::ToggleSettings),
+                overlay,
+                scale,
+            ));
+        }
         if self.controls.tools
             || self.controls.tracks
                 && config::tracks::available(&player.video_info().tracks, player.active_tracks())
@@ -1566,6 +1923,318 @@ impl VideoPlayer {
         .align_x(alignment::Horizontal::Left)
         .align_y(alignment::Vertical::Top)
         .padding(8.0 * scale)
+        .into()
+    }
+
+    fn settings_panel<'a, R>(
+        &self,
+        pal: Palette,
+        overlay: OverlayColors,
+        localizer: &Localizer,
+    ) -> Element<'a, VideoMessage, iced_widget::Theme, R>
+    where
+        R: iced_widget::core::Renderer + iced_widget::core::text::Renderer + 'static,
+    {
+        let scale = self.controls.scale;
+        let speed = self.player.as_ref().map_or(1.0, Session::speed);
+        let mut col: Column<'a, VideoMessage, iced_widget::Theme, R> =
+            Column::new().spacing(6.0 * scale);
+
+        let header: Row<'a, VideoMessage, iced_widget::Theme, R> = Row::new()
+            .align_y(alignment::Vertical::Center)
+            .push(
+                text(localizer.text("settings"))
+                    .size(14.0 * scale)
+                    .color(color(overlay.text)),
+            )
+            .push(space::horizontal().width(Length::Fill))
+            .push(
+                button(
+                    text(localizer.text("close"))
+                        .size(12.0 * scale)
+                        .color(color(overlay.text)),
+                )
+                .padding([3.0 * scale, 8.0 * scale])
+                .style(move |theme, status| overlay_button_style(theme, status, overlay))
+                .on_press(VideoMessage::ToggleSettings),
+            );
+        col = col.push(header);
+
+        // Continuous playback speed section.
+        let speed_header: Row<'a, VideoMessage, iced_widget::Theme, R> = Row::new()
+            .align_y(alignment::Vertical::Center)
+            .push(
+                text(format!(
+                    "{}: {}",
+                    localizer.text("playback_speed"),
+                    Speed(speed)
+                ))
+                .size(12.0 * scale)
+                .color(color(overlay.text)),
+            )
+            .push(space::horizontal().width(Length::Fill))
+            .push(
+                button(
+                    text(localizer.text("reset_speed"))
+                        .size(11.0 * scale)
+                        .color(color(overlay.text)),
+                )
+                .padding([2.0 * scale, 6.0 * scale])
+                .style(move |theme, status| overlay_button_style(theme, status, overlay))
+                .on_press(VideoMessage::SetSpeed(1.0)),
+            );
+        col = col.push(speed_header);
+        col = col.push(
+            slider(MIN_SPEED..=MAX_SPEED, speed, VideoMessage::SetSpeed)
+                .step(SPEED_STEP)
+                .width(Length::Fill)
+                .height(14.0 * scale)
+                .style(move |theme, status| overlay_slider_style(theme, status, pal, overlay)),
+        );
+        let mut presets: Row<'a, VideoMessage, iced_widget::Theme, R> =
+            Row::new().spacing(4.0 * scale);
+        for preset in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+            let active = (speed - preset).abs() < 1e-3;
+            presets = presets.push(
+                button(
+                    text(Speed(preset).to_string())
+                        .size(11.0 * scale)
+                        .color(color(if active { pal.accent } else { overlay.text })),
+                )
+                .padding([2.0 * scale, 6.0 * scale])
+                .style(move |theme, status| overlay_button_style(theme, status, overlay))
+                .on_press(VideoMessage::SetSpeed(preset)),
+            );
+        }
+        col = col.push(presets);
+
+        // Interface toggles.
+        col = col.push(
+            checkbox(self.controls.auto_hide)
+                .label(localizer.text("auto_hide_controls"))
+                .size(14.0 * scale)
+                .text_size(12.0 * scale)
+                .on_toggle(VideoMessage::SetAutoHide),
+        );
+        col = col.push(
+            checkbox(self.controls.hover_preview)
+                .label(localizer.text("hover_preview"))
+                .size(14.0 * scale)
+                .text_size(12.0 * scale)
+                .on_toggle(VideoMessage::SetHoverPreview),
+        );
+        col = col.push(
+            checkbox(self.controls.touch_gestures)
+                .label(localizer.text("touch_gestures"))
+                .size(14.0 * scale)
+                .text_size(12.0 * scale)
+                .on_toggle(VideoMessage::SetTouchGestures),
+        );
+        col = col.push(
+            checkbox(self.controls.shortcuts)
+                .label(localizer.text("shortcuts_enabled"))
+                .size(14.0 * scale)
+                .text_size(12.0 * scale)
+                .on_toggle(VideoMessage::SetShortcutsEnabled),
+        );
+        col = col.push(
+            Row::new()
+                .spacing(8.0 * scale)
+                .align_y(alignment::Vertical::Center)
+                .push(
+                    text(format!(
+                        "{}: {:.0}%",
+                        localizer.text("control_scale"),
+                        self.controls.scale * 100.0
+                    ))
+                    .size(12.0 * scale)
+                    .color(color(overlay.text)),
+                )
+                .push(
+                    slider(
+                        0.75..=1.5,
+                        self.controls.scale,
+                        VideoMessage::SetControlScale,
+                    )
+                    .step(0.05_f32)
+                    .width(100.0 * scale)
+                    .height(14.0 * scale)
+                    .style(move |theme, status| overlay_slider_style(theme, status, pal, overlay)),
+                ),
+        );
+
+        // Keyboard shortcuts configuration.
+        col = col.push(
+            Row::new()
+                .align_y(alignment::Vertical::Center)
+                .push(
+                    text(localizer.text("shortcuts"))
+                        .size(13.0 * scale)
+                        .color(color(overlay.text)),
+                )
+                .push(space::horizontal().width(Length::Fill))
+                .push(
+                    button(
+                        text(localizer.text("reset_shortcuts"))
+                            .size(11.0 * scale)
+                            .color(color(overlay.text)),
+                    )
+                    .padding([2.0 * scale, 6.0 * scale])
+                    .style(move |theme, status| overlay_button_style(theme, status, overlay))
+                    .on_press(VideoMessage::ResetKeymap),
+                ),
+        );
+        for binding in ShortcutBinding::ALL {
+            let capturing = self.rebinding == Some(binding);
+            let chord_label = if capturing {
+                localizer.text("press_key")
+            } else {
+                self.controls.keymap.get(binding).map_or_else(
+                    || localizer.text("shortcut_unassigned"),
+                    |chord| chord.to_string(),
+                )
+            };
+            col = col.push(
+                Row::new()
+                    .align_y(alignment::Vertical::Center)
+                    .push(
+                        text(localizer.text(binding.label_key()))
+                            .size(12.0 * scale)
+                            .color(color(overlay.text)),
+                    )
+                    .push(space::horizontal().width(Length::Fill))
+                    .push(
+                        button(
+                            text(chord_label)
+                                .size(11.0 * scale)
+                                .color(color(if capturing { pal.accent } else { overlay.text })),
+                        )
+                        .padding([3.0 * scale, 8.0 * scale])
+                        .style(move |theme, status| overlay_button_style(theme, status, overlay))
+                        .on_press(VideoMessage::StartRebind(binding)),
+                    ),
+            );
+        }
+
+        let panel = container(iced_widget::scrollable(col))
+            .padding(10.0 * scale)
+            .max_width(340.0 * scale)
+            .max_height(380.0 * scale)
+            .style(move |_| overlay_tooltip_style(overlay));
+        let position = match self.controls.position {
+            ControlPosition::Bottom => alignment::Vertical::Bottom,
+            ControlPosition::Top => alignment::Vertical::Top,
+        };
+        container(panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(alignment::Horizontal::Right)
+            .align_y(position)
+            .padding([62.0 * scale, 8.0 * scale])
+            .into()
+    }
+
+    fn seek_preview_overlay<'a, R>(
+        &self,
+        overlay: OverlayColors,
+    ) -> Element<'a, VideoMessage, iced_widget::Theme, R>
+    where
+        R: iced_widget::core::Renderer
+            + iced_widget::core::text::Renderer
+            + iced_widget::renderer::wgpu::primitive::Renderer
+            + 'static,
+    {
+        let Some(fraction) = self.hover_fraction else {
+            return space::horizontal().into();
+        };
+        let Some(player) = self.player.as_ref() else {
+            return space::horizontal().into();
+        };
+        let Some(duration) = player.duration().filter(|d| !d.is_zero()) else {
+            return space::horizontal().into();
+        };
+        let scale = self.controls.scale;
+        let hover_time = Duration::from_secs_f64((fraction as f64) * duration.as_secs_f64());
+        let chapter = chapter_at(&player.video_info().chapters, hover_time).map(str::to_owned);
+
+        let mut content: Column<'a, VideoMessage, iced_widget::Theme, R> = Column::new()
+            .spacing(4.0 * scale)
+            .align_x(alignment::Horizontal::Center);
+        if let Some(frame) = self.hover_frame.clone() {
+            let max_w = 160.0 * scale;
+            let ratio = (max_w / (frame.width.max(1) as f32)).min(1.0);
+            let w = frame.width as f32 * ratio;
+            let h = frame.height as f32 * ratio;
+            content = content.push(PreviewThumbnail::new(frame).view(w, h));
+        }
+        content = content.push(
+            text(format_time(hover_time))
+                .size(12.0 * scale)
+                .color(color(overlay.text)),
+        );
+        if let Some(title) = chapter {
+            content = content.push(text(title).size(11.0 * scale).color(color(overlay.dim)));
+        }
+        let card = container(content)
+            .padding([6.0 * scale, 8.0 * scale])
+            .style(move |_| overlay_tooltip_style(overlay));
+        let position = match self.controls.position {
+            ControlPosition::Bottom => alignment::Vertical::Bottom,
+            ControlPosition::Top => alignment::Vertical::Top,
+        };
+        let align_x = if fraction < 0.2 {
+            alignment::Horizontal::Left
+        } else if fraction > 0.8 {
+            alignment::Horizontal::Right
+        } else {
+            alignment::Horizontal::Center
+        };
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(align_x)
+            .align_y(position)
+            .padding([64.0 * scale, 12.0 * scale])
+            .into()
+    }
+
+    fn touch_feedback_overlay<'a, R>(
+        &self,
+        overlay: OverlayColors,
+        localizer: &Localizer,
+    ) -> Element<'a, VideoMessage, iced_widget::Theme, R>
+    where
+        R: iced_widget::core::Renderer + iced_widget::core::text::Renderer + 'static,
+    {
+        let Some(feedback) = self.touch.feedback() else {
+            return space::horizontal().into();
+        };
+        let label = match feedback {
+            TouchFeedback::SeekDelta(seconds) => {
+                if seconds >= 0 {
+                    format!("+{seconds}s")
+                } else {
+                    format!("{seconds}s")
+                }
+            }
+            TouchFeedback::Volume(volume) => {
+                format!(
+                    "{}: {:.0}%",
+                    localizer.text("volume"),
+                    volume.clamp(0.0, 1.0) * 100.0
+                )
+            }
+        };
+        let scale = self.controls.scale;
+        container(
+            container(text(label).size(14.0 * scale).color(color(overlay.text)))
+                .padding([8.0 * scale, 16.0 * scale])
+                .style(move |_| overlay_tooltip_style(overlay)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(alignment::Horizontal::Center)
+        .align_y(alignment::Vertical::Center)
         .into()
     }
 
@@ -1702,15 +2371,18 @@ fn iced_key_code(key: &Key) -> Option<KeyCode> {
 }
 
 fn shortcut_filter(
-    ((shortcuts, keymap), event): ((bool, Keymap), KeyEvent),
+    ((shortcuts, keymap, capturing, overlay_open), event): ((bool, Keymap, bool, bool), KeyEvent),
 ) -> Option<VideoMessage> {
-    shortcut_message(event, shortcuts, &keymap)
+    shortcut_message(event, shortcuts, &keymap, capturing, overlay_open)
 }
 
-fn shortcut_message(event: KeyEvent, shortcuts: bool, keymap: &Keymap) -> Option<VideoMessage> {
-    if !shortcuts {
-        return None;
-    }
+fn shortcut_message(
+    event: KeyEvent,
+    shortcuts: bool,
+    keymap: &Keymap,
+    capturing: bool,
+    overlay_open: bool,
+) -> Option<VideoMessage> {
     let KeyEvent::KeyPressed {
         key,
         modifiers,
@@ -1720,6 +2392,22 @@ fn shortcut_message(event: KeyEvent, shortcuts: bool, keymap: &Keymap) -> Option
     else {
         return None;
     };
+    if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+        if capturing || overlay_open {
+            return Some(VideoMessage::CancelOverlay);
+        }
+        return None;
+    }
+    if capturing {
+        let code = iced_key_code(&key)?;
+        return Some(VideoMessage::RebindKey(KeyChord {
+            key: code,
+            shift: modifiers.shift(),
+        }));
+    }
+    if !shortcuts {
+        return None;
+    }
     let code = iced_key_code(&key)?;
     let action = keymap.action(code, modifiers.shift(), repeat)?;
     Some(match action {

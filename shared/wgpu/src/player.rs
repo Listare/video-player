@@ -51,6 +51,25 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
+    /// Wrap a standalone RGBA8 texture (such as a hover preview thumbnail) for
+    /// presentation through [`VideoRenderer`].
+    #[doc(hidden)]
+    pub fn from_texture(texture: wgpu::Texture) -> Self {
+        Self {
+            texture,
+            position: Duration::ZERO,
+            duration: Duration::ZERO,
+            sample_aspect_ratio: (1, 1),
+            rotation: 0,
+            mirrored: false,
+            path: DecodeMethod::Software,
+            output: crate::VideoOutput::Sdr8,
+            source_color: (0, 0),
+            hdr: crate::HdrMetadata::default(),
+            recycler: None,
+        }
+    }
+
     /// Copy timing, dimensions and decode path without retaining the texture.
     pub fn info(&self) -> VideoFrameInfo {
         VideoFrameInfo {

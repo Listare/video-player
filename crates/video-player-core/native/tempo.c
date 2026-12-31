@@ -101,3 +101,22 @@ int vp_tempo_pull(Tempo *t, const float **samples) {
     *samples = (const float *)f->data[0];
     return f->nb_samples;
 }
+
+#ifdef __linux__
+typedef void (*vp_alsa_error_handler_t)(
+    const char *file, int line, const char *function, int err, const char *fmt, ...);
+extern int snd_lib_error_set_handler(vp_alsa_error_handler_t handler);
+
+static void vp_alsa_quiet_handler(
+    const char *file, int line, const char *function, int err, const char *fmt, ...) {
+    (void)file;
+    (void)line;
+    (void)function;
+    (void)err;
+    (void)fmt;
+}
+
+void vp_silence_alsa_errors(void) {
+    snd_lib_error_set_handler(vp_alsa_quiet_handler);
+}
+#endif

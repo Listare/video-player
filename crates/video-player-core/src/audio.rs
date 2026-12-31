@@ -75,9 +75,22 @@ fn query_settings(program: &str, args: &[&str]) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn silence_alsa_errors() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        unsafe extern "C" {
+            fn vp_silence_alsa_errors();
+        }
+        unsafe { vp_silence_alsa_errors() };
+    });
+}
+
 /// List distinct CPAL output names on the default host. Enumeration may block.
 /// Pass a name to the player to select the first matching device.
 pub fn audio_output_devices() -> Result<Vec<String>, Error> {
+    #[cfg(target_os = "linux")]
+    silence_alsa_errors();
     let mut names: Vec<_> = cpal::default_host()
         .output_devices()
         .map_err(|e| Error::Audio(e.to_string()))?
@@ -147,6 +160,8 @@ fn open_output_stream(
     layout: AudioLayout,
     lost: Arc<AtomicBool>,
 ) -> Result<Output, rodio::StreamError> {
+    #[cfg(target_os = "linux")]
+    silence_alsa_errors();
     let host = cpal::default_host();
     #[cfg(target_os = "linux")]
     let rate = query_pipewire_rate().unwrap_or(48_000);

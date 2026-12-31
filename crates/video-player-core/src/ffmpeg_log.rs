@@ -23,6 +23,7 @@ extern "C" fn log(level: c_int, message: *const c_char) {
         }
         // Cutoffs from libavutil/log.h. FFmpeg emits some intermediate levels.
         match level {
+            ..=16 if is_network_log(message) => tracing::warn!(target: "ffmpeg", "{message}"),
             ..=16 => tracing::error!(target: "ffmpeg", "{message}"),
             17..=24 => tracing::warn!(target: "ffmpeg", "{message}"),
             25..=32 => tracing::info!(target: "ffmpeg", "{message}"),
@@ -30,4 +31,38 @@ extern "C" fn log(level: c_int, message: *const c_char) {
             _ => tracing::trace!(target: "ffmpeg", "{message}"),
         }
     });
+}
+
+#[cfg(any(feature = "tracing", test))]
+fn is_network_log(message: &str) -> bool {
+    const NETWORK_PREFIXES: [&str; 10] = [
+        "[tls @ ",
+        "[tcp @ ",
+        "[http @ ",
+        "[https @ ",
+        "[hls @ ",
+        "[rtsp @ ",
+        "[rtmp @ ",
+        "[rtmps @ ",
+        "[udp @ ",
+        "[srt @ ",
+    ];
+    NETWORK_PREFIXES
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_network_log;
+
+    #[test]
+    fn classifies_ffmpeg_network_logs() {
+        assert!(is_network_log(
+            "[tls @ 0000027bddebee40] Unable to read from socket"
+        ));
+        assert!(is_network_log("[https @ 0x1234] HTTP error 503"));
+        assert!(is_network_log("[tcp @ 0x1234] Connection timed out"));
+        assert!(!is_network_log("[h264 @ 0x1234] Invalid NAL unit"));
+    }
 }

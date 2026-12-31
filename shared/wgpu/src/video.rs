@@ -8,9 +8,8 @@ use video_player_core::{DecodeMethod, Decoder, Error, FrameInfo};
 
 use crate::vulkan;
 
-const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const PARAMS_SIZE: u64 = 48;
-#[cfg(any(target_os = "linux", windows))]
+use video_player_core::VideoOutput;
+const PARAMS_SIZE: u64 = 64;
 const P010_FEATURES: wgpu::Features =
     wgpu::Features::TEXTURE_FORMAT_P010.union(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
 
@@ -49,7 +48,7 @@ impl Recycler {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn take(&self, size: wgpu::Extent3d, hardware: bool) -> Option<wgpu::Texture> {
+    pub(crate) fn take(&self, size: wgpu::Extent3d, hardware: bool) -> Option<wgpu::Texture> {
         let mut entries = self.lock();
         let index = entries.iter().position(|entry| {
             entry.hardware == hardware
@@ -69,18 +68,67 @@ impl Recycler {
 }
 
 pub(crate) struct Renderer {
+    output: VideoOutput,
+    format: wgpu::TextureFormat,
+    lut: wgpu::TextureView,
+    calibrated: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: Option<wgpu::RenderPipeline>,
     recycler: Arc<Recycler>,
+    pub(crate) overlays: Arc<Recycler>,
     rgba: Vec<u8>,
+    planes: Option<(wgpu::Texture, wgpu::Texture)>,
     params: Option<wgpu::Buffer>,
     last_params: Vec<u8>,
 }
 
 impl Renderer {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, buffered_frames: usize) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buffered_frames: usize,
+        output: VideoOutput,
+        profile: Option<&video_player_core::DisplayProfile>,
+    ) -> Self {
+        let profile = profile.filter(|_| output != VideoOutput::Passthrough10);
+        let n = if profile.is_some() { 33 } else { 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("monitor LUT"),
+            size: wgpu::Extent3d {
+                width: n,
+                height: n,
+                depth_or_array_layers: n,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgb10a2Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        if let Some(profile) = profile {
+            let bytes: Vec<_> = profile.lut().iter().flat_map(|v| v.to_le_bytes()).collect();
+            queue.write_texture(
+                texture.as_image_copy(),
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(n * 4),
+                    rows_per_image: Some(n),
+                },
+                texture.size(),
+            );
+        }
         Self {
+            output,
+            format: if output == VideoOutput::Sdr8 {
+                wgpu::TextureFormat::Rgba8Unorm
+            } else {
+                wgpu::TextureFormat::Rgb10a2Unorm
+            },
+            lut: texture.create_view(&Default::default()),
+            calibrated: profile.is_some(),
             device: device.clone(),
             queue: queue.clone(),
             pipeline: None,
@@ -89,7 +137,12 @@ impl Renderer {
                 capacity: buffered_frames.saturating_add(2),
                 entries: Mutex::new(Vec::new()),
             }),
+            overlays: Arc::new(Recycler {
+                capacity: 3,
+                entries: Mutex::new(Vec::new()),
+            }),
             rgba: Vec::new(),
+            planes: None,
             params: None,
             last_params: Vec::new(),
         }
@@ -171,6 +224,18 @@ impl Renderer {
             ));
         }
         let target = self.target(visible, false);
+        if info.width as u32 <= limit && info.height as u32 <= limit {
+            let packing = decoder.upload_planes(&mut self.rgba, info.width, info.height)?;
+            if packing != 0 {
+                self.upload_yuv(info, packing, &target);
+                return Ok((target, method));
+            }
+        }
+        if self.output != VideoOutput::Sdr8 || self.calibrated {
+            return Err(Error::Configuration(
+                "10-bit or ICC output requires supported YUV planes",
+            ));
+        }
         let stride = visible.width.checked_mul(4).ok_or(Error::InvalidFrame)?;
         // libswscale may use SIMD past the row's nominal end.
         let padded_stride = stride.next_multiple_of(64);
@@ -196,6 +261,21 @@ impl Renderer {
             visible,
         );
         Ok((target, method))
+    }
+
+    pub fn audio_placeholder(&self) -> wgpu::Texture {
+        let target = self.create_target(extent(1, 1), false);
+        self.queue.write_texture(
+            target.as_image_copy(),
+            if self.output == VideoOutput::Sdr8 {
+                &[0, 0, 0, 255]
+            } else {
+                &[0, 0, 0, 192]
+            },
+            Default::default(),
+            extent(1, 1),
+        );
+        target
     }
 
     fn target(&self, size: wgpu::Extent3d, hardware: bool) -> wgpu::Texture {
@@ -226,13 +306,13 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: OUTPUT_FORMAT,
+            format: self.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
                 | if hardware {
                     wgpu::TextureUsages::RENDER_ATTACHMENT
                 } else {
-                    wgpu::TextureUsages::COPY_DST
+                    wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT
                 },
             view_formats: &[],
         })
@@ -246,22 +326,15 @@ impl Renderer {
         target: &wgpu::Texture,
         config: &Arc<vulkan::DecodeConfig>,
     ) -> Result<(), Error> {
-        if vk::Format::from_raw(frame.format as i32) != vk::Format::G8_B8R8_2PLANE_420_UNORM {
-            return Err(Error::Hardware("Vulkan decoder did not produce NV12"));
-        }
-        let format = wgpu::TextureFormat::NV12;
-        let limit = self.device.limits().max_texture_dimension_2d;
-        if !self
-            .device
-            .features()
-            .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
-            || !(2..=limit).contains(&frame.width)
-            || !(2..=limit).contains(&frame.height)
-            || !frame.width.is_multiple_of(2)
-            || !frame.height.is_multiple_of(2)
-            || info.width as u32 > frame.width
-            || info.height as u32 > frame.height
-            || frame.image == 0
+        let ten_bit = match vk::Format::from_raw(frame.format as i32) {
+            vk::Format::G8_B8R8_2PLANE_420_UNORM => false,
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => true,
+            _ => return Err(Error::Hardware("expected Vulkan NV12 or P010")),
+        };
+        let format = plane_format(&self.device, info, frame.width, frame.height, ten_bit).ok_or(
+            Error::Hardware("unsupported Vulkan plane format or dimensions"),
+        )?;
+        if frame.image == 0
             || frame.semaphore == 0
             || frame.value == u64::MAX
             || frame.layout == vk::ImageLayout::UNDEFINED.as_raw() as u32
@@ -348,15 +421,85 @@ impl Renderer {
             array_layer_count: Some(1),
             ..Default::default()
         });
+        let packing = if texture.format() == wgpu::TextureFormat::P010 {
+            4
+        } else {
+            1
+        };
+        self.convert_views(info, y, uv, target, packing)
+    }
+
+    fn upload_yuv(&mut self, info: FrameInfo, packing: i32, target: &wgpu::Texture) {
+        use wgpu::TextureFormat::*;
+        let (w, h) = (info.width as u32, info.height as u32);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let (yf, uvf, bytes) = if packing == 1 {
+            (R8Unorm, Rg8Unorm, 1)
+        } else {
+            (Rg8Unorm, Rgba8Unorm, 2)
+        };
+        if self
+            .planes
+            .as_ref()
+            .is_none_or(|(y, _)| y.width() != w || y.height() != h || y.format() != yf)
+        {
+            let plane = |size, format| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("video upload plane"),
+                    size,
+                    format,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    view_formats: &[],
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                })
+            };
+            self.planes = Some((plane(extent(w, h), yf), plane(extent(cw, ch), uvf)));
+        }
+        let (y, uv) = self.planes.as_ref().unwrap();
+        let (luma, chroma) = self.rgba.split_at(w as usize * h as usize * bytes as usize);
+        for (tex, data, stride) in [(y, luma, w * bytes), (uv, chroma, cw * 2 * bytes)] {
+            self.queue.write_texture(
+                tex.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+                tex.size(),
+            );
+        }
+        let encoder = self.convert_views(
+            info,
+            y.create_view(&Default::default()),
+            uv.create_view(&Default::default()),
+            target,
+            packing,
+        );
+        self.queue.submit([encoder.finish()]);
+    }
+
+    fn convert_views(
+        &mut self,
+        info: FrameInfo,
+        y: wgpu::TextureView,
+        uv: wgpu::TextureView,
+        target: &wgpu::Texture,
+        packing: i32,
+    ) -> wgpu::CommandEncoder {
         let params = conversion_params(
             info,
             target.width(),
             target.height(),
-            texture.format() == wgpu::TextureFormat::P010,
+            packing,
+            self.output,
+            self.calibrated,
         );
         let pipeline = self
             .pipeline
-            .get_or_insert_with(|| create_pipeline(&self.device));
+            .get_or_insert_with(|| create_pipeline(&self.device, self.format));
         if self.params.is_none() {
             self.params = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("video conversion parameters"),
@@ -389,6 +532,10 @@ impl Renderer {
                     binding: 2,
                     resource: uniform.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.lut),
+                },
             ],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
@@ -416,7 +563,6 @@ impl Renderer {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn plane_format(
     device: &wgpu::Device,
     info: FrameInfo,
@@ -507,14 +653,21 @@ pub(crate) fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     }
 }
 
-fn conversion_params(info: FrameInfo, width: u32, height: u32, ten_bit: bool) -> Vec<u8> {
+fn conversion_params(
+    info: FrameInfo,
+    width: u32,
+    height: u32,
+    packing: i32,
+    output: VideoOutput,
+    calibrated: bool,
+) -> Vec<u8> {
     let (kr, kb) = match info.matrix {
         1 => (0.2126, 0.0722), // BT.709
         9 => (0.2627, 0.0593), // BT.2020 nonconstant luminance
         2 if height >= 720 => (0.2126, 0.0722),
         _ => (0.299, 0.114), // BT.601
     };
-    let (sample_scale, max_code, code_scale) = if ten_bit {
+    let (sample_scale, max_code, code_scale) = if packing != 1 {
         (65535.0 / 64.0, 1023.0, 4.0)
     } else {
         (255.0, 255.0, 1.0)
@@ -529,7 +682,7 @@ fn conversion_params(info: FrameInfo, width: u32, height: u32, ten_bit: bool) ->
             1.0 / (224.0 * code_scale),
         ]
     };
-    let values: [f32; 12] = [
+    let values: [f32; 16] = [
         info.crop_left as f32,
         info.crop_top as f32,
         width as f32,
@@ -541,12 +694,16 @@ fn conversion_params(info: FrameInfo, width: u32, height: u32, ten_bit: bool) ->
         kr,
         kb,
         sample_scale,
-        0.0,
+        packing as f32,
+        info.primaries as f32,
+        info.transfer as f32,
+        (output == VideoOutput::Passthrough10) as u8 as f32,
+        calibrated as u8 as f32,
     ];
     values.into_iter().flat_map(f32::to_ne_bytes).collect()
 }
 
-fn create_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("video YUV conversion"),
         source: wgpu::ShaderSource::Wgsl(include_str!("convert.wgsl").into()),
@@ -564,7 +721,7 @@ fn create_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
             module: &shader,
             entry_point: Some("fragment"),
             compilation_options: Default::default(),
-            targets: &[Some(OUTPUT_FORMAT.into())],
+            targets: &[Some(format.into())],
         }),
         primitive: Default::default(),
         depth_stencil: None,

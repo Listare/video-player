@@ -32,6 +32,18 @@ pub(crate) fn render_node(device: &wgpu::Device) -> Option<std::ffi::CString> {
     )
 }
 
+pub(crate) fn render_nodes(device: &wgpu::Device) -> Vec<std::ffi::CString> {
+    let Some(hal) = (unsafe { device.as_hal::<Api>() }) else {
+        return Vec::new();
+    };
+    let instance = hal.shared_instance().raw_instance();
+    unsafe { instance.enumerate_physical_devices() }
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|physical| drm_render_node(instance, physical))
+        .collect()
+}
+
 pub(crate) fn adapter_render_node(adapter: &wgpu::Adapter) -> Option<std::ffi::CString> {
     let hal = unsafe { adapter.as_hal::<Api>() }?;
     drm_render_node(

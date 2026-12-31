@@ -18,9 +18,11 @@ pub struct PlaybackController {
     muted: bool,
     volume: f32,
     events: VecDeque<PlaybackEvent>,
+    dispatched: usize,
     last_status: Option<PlaybackStatusKind>,
     finished_sent: bool,
     error: Option<HookError>,
+    track_error: Option<HookError>,
     scrub: Option<f32>,
     fps: f32,
     last_fps_tick: Option<Instant>,
@@ -36,9 +38,11 @@ impl Default for PlaybackController {
             muted: false,
             volume: 1.0,
             events: VecDeque::new(),
+            dispatched: 0,
             last_status: None,
             finished_sent: false,
             error: None,
+            track_error: None,
             scrub: None,
             fps: 0.0,
             last_fps_tick: None,
@@ -67,6 +71,22 @@ impl PlaybackController {
         self.events.push_back(event);
     }
 
+    pub fn track_error(&self) -> Option<&HookError> {
+        self.track_error.as_ref()
+    }
+
+    pub fn record_track_change(
+        &mut self,
+        track: video_player_core::Track,
+        result: &Result<(), video_player_core::Error>,
+    ) {
+        self.track_error = result.as_ref().err().map(HookError::from);
+        self.push_event(match &self.track_error {
+            Some(error) => PlaybackEvent::TrackChangeFailed(error.clone()),
+            None => PlaybackEvent::TrackChanged(track),
+        });
+    }
+
     pub fn clear_error_state(&mut self) {
         self.error = None;
         self.last_status = None;
@@ -87,7 +107,16 @@ impl PlaybackController {
         self.scrub.take()
     }
 
+    /// Deliver new notifications once while retaining them for polling.
+    pub fn dispatch_events(&mut self, callback: &mut dyn FnMut(&PlaybackEvent)) {
+        for event in self.events.iter().skip(self.dispatched) {
+            callback(event);
+        }
+        self.dispatched = self.events.len();
+    }
+
     pub fn take_events(&mut self) -> Vec<PlaybackEvent> {
+        self.dispatched = 0;
         self.events.drain(..).collect()
     }
 
@@ -427,6 +456,21 @@ mod tests {
         fn delivered_video_frames(&self) -> u64 {
             1
         }
+    }
+
+    #[test]
+    fn dispatch_does_not_replay_events_waiting_for_poll() {
+        let mut controller = PlaybackController::new();
+        let mut delivered = Vec::new();
+        controller.push_event(PlaybackEvent::RetryRequested);
+        controller.dispatch_events(&mut |e| delivered.push(e.clone()));
+        controller.dispatch_events(&mut |e| delivered.push(e.clone()));
+        controller.push_event(PlaybackEvent::Finished);
+        controller.dispatch_events(&mut |e| delivered.push(e.clone()));
+        assert_eq!(delivered, controller.take_events());
+        controller.push_event(PlaybackEvent::RetryRequested);
+        controller.dispatch_events(&mut |e| delivered.push(e.clone()));
+        assert_eq!(delivered.len(), 3);
     }
 
     #[test]

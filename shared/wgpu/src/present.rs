@@ -20,6 +20,168 @@ pub struct VideoRect {
     pub height: f32,
 }
 
+fn display_size(width: u32, height: u32, sar: (u32, u32), rotation: u16) -> (f32, f32) {
+    let width = width as f32 * sar.0.max(1) as f32 / sar.1.max(1) as f32;
+    let height = height as f32;
+    if matches!(rotation, 90 | 270) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+// Inverse rotation about the texture center, in top-left coordinates.
+fn uv_matrix(rotation: u16, mirrored: bool) -> [f32; 4] {
+    let mut m = match rotation {
+        90 => [0., 1., -1., 0.],
+        180 => [-1., 0., 0., -1.],
+        270 => [0., -1., 1., 0.],
+        _ => [1., 0., 0., 1.],
+    };
+    if mirrored {
+        m[0] *= -1.;
+        m[2] *= -1.;
+    }
+    m
+}
+
+impl VideoFrame {
+    /// Size in square pixels after applying sample aspect ratio and rotation.
+    pub fn display_size(&self) -> (f32, f32) {
+        display_size(
+            self.texture.width(),
+            self.texture.height(),
+            self.sample_aspect_ratio,
+            self.rotation,
+        )
+    }
+
+    /// Convert a normalized display coordinate to a texture coordinate.
+    pub fn texture_uv(&self, x: f32, y: f32) -> (f32, f32) {
+        let [a, b, c, d] = uv_matrix(self.rotation, self.mirrored);
+        (
+            0.5 + a * (x - 0.5) + b * (y - 0.5),
+            0.5 + c * (x - 0.5) + d * (y - 0.5),
+        )
+    }
+}
+
+impl VideoFrame {
+    /// Render an upright square-pixel PNG without UI overlays. The device and
+    /// queue must own this frame. This call waits for the readback to finish.
+    pub fn screenshot_png(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<Vec<u8>, Error> {
+        let (w, h) = self.display_size();
+        let (width, height) = (w.round().max(1.) as u32, h.round().max(1.) as u32);
+        let limit = device.limits().max_texture_dimension_2d;
+        if width > limit || height > limit {
+            return Err(Error::InvalidFrame);
+        }
+        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let length = u64::from(stride) * u64::from(height);
+        if length > device.limits().max_buffer_size {
+            return Err(Error::InvalidFrame);
+        }
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let size = crate::video::extent(width, height);
+        let image = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("screenshot"),
+            size,
+            format,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            view_formats: &[],
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screenshot readback"),
+            size: length,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let renderer = VideoRenderer::new(
+            device,
+            &VideoPassLayout {
+                color_formats: &[Some(format)],
+                color_attachment: 0,
+                depth_stencil_format: None,
+                sample_count: 1,
+                multiview_mask: None,
+            },
+        )?;
+        let viewport = VideoRect::new(0., 0., width as f32, height as f32);
+        let draw = renderer.prepare(self, viewport, viewport)?;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let view = image.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            draw.draw_last(&mut pass);
+        }
+        encoder.copy_texture_to_buffer(
+            image.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        let index = queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            })
+            .map_err(|e| Error::Graphics(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| Error::Graphics(e.to_string()))?
+            .map_err(|e| Error::Graphics(e.to_string()))?;
+        let mapped = buffer.slice(..).get_mapped_range();
+        #[cfg(wgpu_30)]
+        let mapped = mapped.map_err(|e| Error::Graphics(e.to_string()))?;
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        for row in mapped.chunks_exact(stride as usize) {
+            pixels.extend_from_slice(&row[..width as usize * 4]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        let mut output = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut output, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().map_err(|e| Error::Io(e.into()))?;
+            writer
+                .write_image_data(&pixels)
+                .map_err(|e| Error::Io(e.into()))?;
+            writer.finish().map_err(|e| Error::Io(e.into()))?;
+        }
+        Ok(output)
+    }
+}
+
 impl VideoRect {
     /// Construct a rectangle in attachment coordinates. Use positive dimensions.
     pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
@@ -33,8 +195,16 @@ impl VideoRect {
 
     /// Center a frame in this rectangle while retaining its aspect ratio.
     pub fn fit(self, frame_width: u32, frame_height: u32) -> Self {
-        let frame_width = frame_width as f32;
-        let frame_height = frame_height as f32;
+        self.fit_size(frame_width as f32, frame_height as f32)
+    }
+
+    /// Fit the displayed frame, including sample aspect ratio and rotation.
+    pub fn fit_frame(self, frame: &VideoFrame) -> Self {
+        let (width, height) = frame.display_size();
+        self.fit_size(width, height)
+    }
+
+    fn fit_size(self, frame_width: f32, frame_height: f32) -> Self {
         let scale = (self.width / frame_width).min(self.height / frame_height);
         let width = (frame_width * scale).min(self.width);
         let height = (frame_height * scale).min(self.height);
@@ -89,13 +259,13 @@ struct DrawCache {
 }
 
 struct Geometry {
-    clip: [f32; 4],
+    clip: [f32; 8],
     uniform: wgpu::Buffer,
 }
 
 struct CachedBinding {
     texture: wgpu::Texture,
-    clip: [f32; 4],
+    clip: [f32; 8],
     group: wgpu::BindGroup,
 }
 
@@ -117,7 +287,7 @@ impl VideoRenderer {
             .map(|(index, format)| {
                 format.map(|format| wgpu::ColorTargetState {
                     format,
-                    blend: None,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: if index == pass.color_attachment {
                         wgpu::ColorWrites::ALL
                     } else {
@@ -221,11 +391,16 @@ impl VideoRenderer {
                 "video rectangle and viewport must be finite with positive sizes",
             ));
         }
+        let [a, b, c, d] = uv_matrix(frame.rotation, frame.mirrored);
         let values = [
             2.0 * ((rectangle.x - viewport.x) / viewport.width) - 1.0,
             1.0 - 2.0 * ((rectangle.y - viewport.y) / viewport.height),
             2.0 * (rectangle.width / viewport.width),
             -2.0 * (rectangle.height / viewport.height),
+            a,
+            b,
+            c,
+            d,
         ];
         if values.iter().any(|value| !value.is_finite()) {
             return Err(Error::Configuration(
@@ -257,7 +432,7 @@ impl VideoRenderer {
                     .remove(index)
                     .expect("geometry index was found")
             } else {
-                let mut bytes = [0u8; 16];
+                let mut bytes = [0u8; 32];
                 for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                     *chunk = value.to_ne_bytes();
                 }
@@ -354,6 +529,18 @@ impl VideoDraw<'_> {
 #[cfg(test)]
 mod tests {
     use super::VideoRect;
+
+    #[test]
+    fn anamorphic_portrait_applies_sar_before_rotation() {
+        assert_eq!(super::display_size(720, 576, (16, 15), 90), (576., 768.));
+        assert_eq!(super::display_size(720, 576, (16, 15), 180), (768., 576.));
+        assert_eq!(super::uv_matrix(0, true), [-1., 0., 0., 1.]);
+        assert_eq!(super::uv_matrix(90, true), [0., 1., 1., 0.]);
+        assert_eq!(super::uv_matrix(180, true), [1., 0., 0., -1.]);
+        assert_eq!(super::uv_matrix(270, true), [0., -1., -1., 0.]);
+        assert_eq!(super::uv_matrix(90, false), [0., 1., -1., 0.]);
+        assert_eq!(super::uv_matrix(270, false), [0., -1., 1., 0.]);
+    }
 
     #[test]
     fn fit_centers_video_in_wide_and_tall_rectangles() {

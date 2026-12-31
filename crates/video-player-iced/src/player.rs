@@ -1,4 +1,7 @@
 use std::{path::PathBuf, time::Duration};
+#[path = "../../../shared/gui/tools.rs"]
+mod tools;
+pub use tools::MediaAction;
 
 use iced_runtime::{
     Task,
@@ -15,8 +18,8 @@ use iced_widget::{
     text, tooltip,
 };
 use video_player_wgpu_27::{
-    Error, HookError, InputOptions, MediaInput, PlaybackInfo, Player, PlayerOptions, PlayerRequest,
-    SourceProvider, SourceResolveReason, SourceState, VideoStreamInfo,
+    Error, HookError, InputOptions, PlaybackInfo, Player, PlayerOptions, PlayerRequest, Session,
+    SourceProvider, SourceResolveReason, SourceState, VideoStreamInfo, WorkerStage,
 };
 
 use unic_langid::LanguageIdentifier;
@@ -24,8 +27,9 @@ use unic_langid::LanguageIdentifier;
 use crate::widget::VideoWidget;
 use video_player_ui::{
     self as config, ControlPosition, Controls, Icon, InitialState, KeyCode, Keymap, Localizer,
-    OverlayColors, Palette, PlaybackEvent, PlaybackState, PlaybackStatusKind, PlayerAction,
-    PlayerTheme, ShortcutAction, Speed, VolumeStyle, control::PlaybackController, format_time,
+    OverlayColors, Palette, PlaybackBackend, PlaybackEvent, PlaybackState, PlaybackStatusKind,
+    PlayerAction, PlayerTheme, ShortcutAction, Speed, VolumeStyle, control::PlaybackController,
+    format_time,
 };
 
 static SPEED_OPTIONS: [Speed; 9] = Speed::ALL;
@@ -35,6 +39,8 @@ type StatsProvider = Box<dyn Fn(&PlaybackState, &PlaybackInfo, &VideoStreamInfo)
 /// Messages produced by the built-in player UI and its subscription.
 #[derive(Clone, Debug, PartialEq)]
 pub enum VideoMessage {
+    /// Playback menu action.
+    Media(MediaAction),
     /// Drive decoding and grab a freshly delivered frame.
     Tick,
     /// Toggle playback, or replay after reaching the end.
@@ -61,6 +67,10 @@ pub enum VideoMessage {
     SpeedStep(bool),
     /// Ask the host application to toggle fullscreen for its window.
     ToggleFullscreen,
+    /// Show or hide the track selector.
+    ToggleTracks,
+    /// Select a video, audio or subtitle track.
+    SelectTrack(crate::Track),
     /// Toggle the playback statistics overlay.
     ToggleStats,
     /// Show or hide the popup volume panel.
@@ -97,6 +107,7 @@ struct SourceConfig {
 
 /// Builder for [`VideoPlayer`].
 pub struct VideoPlayerBuilder {
+    background: bool,
     player: Option<Player>,
     source: Option<PathBuf>,
     media: InputOptions,
@@ -119,6 +130,7 @@ pub struct VideoPlayerBuilder {
 impl Default for VideoPlayerBuilder {
     fn default() -> Self {
         Self {
+            background: false,
             player: None,
             source: None,
             media: InputOptions::default(),
@@ -141,6 +153,13 @@ impl Default for VideoPlayerBuilder {
 }
 
 impl VideoPlayerBuilder {
+    /// Open and decode sources on a worker bound to the renderer device.
+    /// Direct player access and callbacks taking a native player require synchronous mode.
+    pub fn background(mut self, enabled: bool) -> Self {
+        self.background = enabled;
+        self
+    }
+
     /// Use an already opened player. It must live on the iced renderer device.
     pub fn player(mut self, player: Player) -> Self {
         self.player = Some(player);
@@ -278,7 +297,12 @@ impl VideoPlayerBuilder {
 
         if let Some(open) = self.player {
             widget.bind_device(open.device(), open.queue());
-            player = Some(open);
+            if self.background {
+                return Err(Error::Configuration(
+                    "native players require synchronous mode",
+                ));
+            }
+            player = Some(Session::local(open));
         } else if let Some(path) = self.source {
             let request = PlayerRequest::new(path)
                 .media(self.media)
@@ -289,14 +313,7 @@ impl VideoPlayerBuilder {
                 device: self.device,
             };
             if let Some((device, queue)) = config.device.clone() {
-                let input =
-                    MediaInput::open_with_options(&config.request.source, &config.request.media)?;
-                let opened = config.request.selection.select_on_device(
-                    input,
-                    &device,
-                    &queue,
-                    config.request.options,
-                )?;
+                let opened = Session::open(&config.request, &device, &queue, self.background)?;
                 widget.bind_device(opened.device(), opened.queue());
                 player = Some(opened);
             }
@@ -321,6 +338,8 @@ impl VideoPlayerBuilder {
         let localizer = Localizer::new(self.language);
 
         Ok(VideoPlayer {
+            tools: Default::default(),
+            background: self.background,
             widget,
             player,
             source,
@@ -339,6 +358,7 @@ impl VideoPlayerBuilder {
             provider_reason: SourceResolveReason::Initial,
             provider_initialized: false,
             show_stats: false,
+            show_tracks: false,
             volume_popup: false,
             fullscreen: false,
         })
@@ -349,8 +369,10 @@ impl VideoPlayerBuilder {
 /// decoding through [`subscription`](Self::subscription), schedules repaints
 /// with the window frame stream and renders the optional control bar.
 pub struct VideoPlayer {
+    tools: tools::Tools,
     widget: VideoWidget,
-    player: Option<Player>,
+    background: bool,
+    player: Option<Session>,
     source: Option<SourceConfig>,
     controller: PlaybackController,
     initial: InitialState,
@@ -367,6 +389,7 @@ pub struct VideoPlayer {
     provider_reason: SourceResolveReason,
     provider_initialized: bool,
     show_stats: bool,
+    show_tracks: bool,
     volume_popup: bool,
     fullscreen: bool,
 }
@@ -382,14 +405,78 @@ impl VideoPlayer {
         Self::builder().player(player).build()
     }
 
-    /// Borrow the underlying player if the source is open.
+    /// Change one audio, video or subtitle track without reopening the source.
+    /// A rejected selection leaves the current player in place.
+    pub fn select_track(&mut self, track: crate::Track) -> Result<(), Error> {
+        let player = self
+            .player
+            .as_mut()
+            .ok_or(Error::Configuration("no player is open"))?;
+        let result = player.select_track(track);
+        if player.stage().is_none() {
+            self.controller.record_track_change(track, &result);
+        }
+        result
+    }
+
+    /// Switch audio outputs. Background mode queues this operation.
+    pub fn set_audio_device(&mut self, name: Option<&str>) -> Result<(), Error> {
+        self.parts()?.1.set_audio_device(name)
+    }
+
+    /// Current output name, absent for default routing or disabled audio.
+    pub fn audio_device(&self) -> Option<&str> {
+        self.player.as_ref().and_then(Session::audio_device)
+    }
+
+    /// Consume a background device change failure without interrupting playback.
+    pub fn take_audio_device_error(&mut self) -> Option<Error> {
+        self.player
+            .as_mut()
+            .and_then(Session::take_audio_device_error)
+    }
+
+    /// Current metadata after the first worker snapshot or synchronous open.
+    pub fn video_info(&self) -> Option<&VideoStreamInfo> {
+        self.player
+            .as_ref()
+            .filter(|p| p.stage() != Some(WorkerStage::Probing))
+            .map(Session::video_info)
+    }
+
+    /// Stream choices after initial preparation.
+    pub fn active_tracks(&self) -> Option<crate::ActiveTracks> {
+        self.player
+            .as_ref()
+            .filter(|p| {
+                !matches!(
+                    p.stage(),
+                    Some(WorkerStage::Probing | WorkerStage::Preparing)
+                )
+            })
+            .map(Session::active_tracks)
+    }
+
+    /// Current stage of background playback, absent in synchronous mode.
+    pub fn worker_stage(&self) -> Option<WorkerStage> {
+        self.player.as_ref().and_then(Session::stage)
+    }
+
+    /// Interrupt background opening or playback. Use retry to start again.
+    pub fn cancel_background(&mut self) {
+        if let Some(player) = &self.player {
+            player.cancel();
+        }
+    }
+
+    /// Borrow the underlying player in synchronous mode.
     pub fn player(&self) -> Option<&Player> {
-        self.player.as_ref()
+        self.player.as_ref().and_then(Session::player)
     }
 
     /// Mutably borrow the underlying player when available.
     pub fn player_mut(&mut self) -> Option<&mut Player> {
-        self.player.as_mut()
+        self.player.as_mut().and_then(Session::player_mut)
     }
 
     /// Borrow the control bar configuration.
@@ -409,12 +496,12 @@ impl VideoPlayer {
 
     /// Whether an open player has a running playback clock.
     pub fn is_playing(&self) -> bool {
-        self.player.as_ref().is_some_and(Player::is_playing)
+        self.player.as_ref().is_some_and(Session::is_playing)
     }
 
     /// Whether the open player has reached the end and drained its buffers.
     pub fn is_finished(&self) -> bool {
-        self.player.as_ref().is_some_and(Player::is_finished)
+        self.player.as_ref().is_some_and(Session::is_finished)
     }
 
     /// Read the UI playback state, or None before a player is available.
@@ -463,7 +550,7 @@ impl VideoPlayer {
 
     /// Read playback and buffering statistics once the source is open.
     pub fn info(&self) -> Option<PlaybackInfo> {
-        self.player.as_ref().map(Player::playback_info)
+        self.player.as_ref().map(Session::playback_info)
     }
 
     /// A UI-independent snapshot for custom control UIs.
@@ -497,7 +584,7 @@ impl VideoPlayer {
         }
     }
 
-    fn parts(&mut self) -> Result<(&mut PlaybackController, &mut Player), Error> {
+    fn parts(&mut self) -> Result<(&mut PlaybackController, &mut Session), Error> {
         let Self {
             controller, player, ..
         } = self;
@@ -549,7 +636,7 @@ impl VideoPlayer {
         controller.toggle_mute(player)
     }
 
-    /// Set the playback multiplier from 0.25 through 4.0. Audio pitch follows the rate.
+    /// Set the playback multiplier from 0.25 through 4.0. Pitch is preserved.
     pub fn set_speed(&mut self, speed: f32) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.set_speed(player, speed)
@@ -570,6 +657,7 @@ impl VideoPlayer {
         self.controller = PlaybackController::new();
         self.provider_pending = false;
         self.show_stats = false;
+        self.show_tracks = false;
         self.volume_popup = false;
         self.try_open()
     }
@@ -588,6 +676,7 @@ impl VideoPlayer {
         self.widget.clear_frame();
         self.controller.set_scrub(None);
         self.show_stats = false;
+        self.show_tracks = false;
         self.volume_popup = false;
         self.provider_pending = true;
         self.provider_reason = reason;
@@ -616,12 +705,7 @@ impl VideoPlayer {
                 self.provider_pending = false;
                 self.controller.push_event(PlaybackEvent::SourceChanged);
                 let events = self.controller.take_events();
-                let input = MediaInput::open_with_options(&request.source, &request.media);
-                let mut player = match input.and_then(|input| {
-                    request
-                        .selection
-                        .select_on_device(input, device, queue, request.options)
-                }) {
+                let mut player = match Session::open(&request, device, queue, self.background) {
                     Ok(player) => player,
                     Err(error) => {
                         for event in events {
@@ -694,6 +778,7 @@ impl VideoPlayer {
         if let Some(provider) = self.source_provider.as_mut() {
             provider.cancel();
         }
+        self.tools.reset_source();
         self.source_provider = None;
         self.provider_pending = false;
         self.source = Some(SourceConfig {
@@ -704,6 +789,7 @@ impl VideoPlayer {
         self.widget.clear_frame();
         self.controller = PlaybackController::new();
         self.show_stats = false;
+        self.show_tracks = false;
         self.volume_popup = false;
         self.try_open()
     }
@@ -719,6 +805,7 @@ impl VideoPlayer {
         if let Some(provider) = self.source_provider.as_mut() {
             provider.cancel();
         }
+        self.tools.reset_source();
         self.source_provider = None;
         self.provider_pending = false;
         self.source = Some(SourceConfig {
@@ -729,6 +816,7 @@ impl VideoPlayer {
         self.widget.clear_frame();
         self.controller = PlaybackController::new();
         self.show_stats = false;
+        self.show_tracks = false;
         self.volume_popup = false;
         self.try_open()
     }
@@ -737,7 +825,13 @@ impl VideoPlayer {
     /// [`subscription`](Self::subscription) and from [`view`](Self::view).
     pub fn update(&mut self, message: VideoMessage) -> Result<(), Error> {
         match message {
+            VideoMessage::Media(action) => {
+                self.run_tool(action);
+                self.show_tracks = !self.tools.message.is_empty();
+                return Ok(());
+            }
             VideoMessage::Tick => {
+                self.tools.poll();
                 self.try_open()?;
                 return self.pump();
             }
@@ -745,6 +839,14 @@ impl VideoPlayer {
             VideoMessage::Action(action) => return self.action(action),
             VideoMessage::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
+                return Ok(());
+            }
+            VideoMessage::ToggleTracks => {
+                self.show_tracks = !self.show_tracks;
+                return Ok(());
+            }
+            VideoMessage::SelectTrack(track) => {
+                self.show_tracks = self.select_track(track).is_err();
                 return Ok(());
             }
             VideoMessage::ToggleStats => {
@@ -764,9 +866,12 @@ impl VideoPlayer {
         };
         match message {
             VideoMessage::Tick
+            | VideoMessage::Media(_)
             | VideoMessage::Retry
             | VideoMessage::Action(_)
             | VideoMessage::ToggleFullscreen
+            | VideoMessage::ToggleTracks
+            | VideoMessage::SelectTrack(_)
             | VideoMessage::ToggleStats
             | VideoMessage::VolumePopup(_)
             | VideoMessage::Custom(_) => unreachable!(),
@@ -839,7 +944,7 @@ impl VideoPlayer {
                     Some(player) => self.controller.needs_tick(player),
                     None => waiting,
                 });
-        if active {
+        if active || self.tools.export.is_some() {
             subscriptions.push(window::frames().map(|_| VideoMessage::Tick));
         }
         if self.controls.shortcuts && self.controller.error().is_none() {
@@ -887,6 +992,25 @@ impl VideoPlayer {
             iced_widget::stack![video].width(width).height(height)
         };
 
+        if let Some(cue) = self.player.as_ref().and_then(Session::subtitle_text) {
+            let caption = container(
+                text(cue)
+                    .size(22)
+                    .color(Color::WHITE)
+                    .align_x(alignment::Horizontal::Center),
+            )
+            .padding(4)
+            .style(|_| container::Style::default().background(Color::from_rgba(0., 0., 0., 0.7)));
+            base = base.push(
+                container(caption)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(alignment::Horizontal::Center)
+                    .align_y(alignment::Vertical::Bottom)
+                    .padding(iced_runtime::core::Padding::default().bottom(80)),
+            );
+        }
+
         if let Some(error) = error {
             let mut content: Column<'_, VideoMessage, iced_widget::Theme, R> = Column::new()
                 .spacing(8)
@@ -922,10 +1046,15 @@ impl VideoPlayer {
         } else if self.provider_pending {
             base = base.push(centered_text(&localizer.text("refreshing_source"), overlay));
         } else if let Some(state) = self.state() {
-            let info = self.player.as_ref().map(Player::playback_info);
+            let info = self.player.as_ref().map(Session::playback_info);
             if info.is_some_and(|info| info.delivered_video_frames == 0) {
                 let message = if state.status == PlaybackStatusKind::Buffering {
-                    localizer.text("buffering")
+                    localizer.text(match self.worker_stage() {
+                        Some(WorkerStage::Probing) => "opening",
+                        Some(WorkerStage::Preparing) => "preparing",
+                        Some(WorkerStage::Reconnecting) => "reconnecting",
+                        _ => "buffering",
+                    })
                 } else {
                     localizer.text("opening")
                 };
@@ -952,7 +1081,15 @@ impl VideoPlayer {
                         .align_y(alignment::Vertical::Center),
                 );
             } else if state.status == PlaybackStatusKind::Buffering {
-                base = base.push(centered_text(&localizer.text("buffering"), overlay));
+                base = base.push(centered_text(
+                    &localizer.text(match self.worker_stage() {
+                        Some(WorkerStage::Probing) => "opening",
+                        Some(WorkerStage::Preparing) => "preparing",
+                        Some(WorkerStage::Reconnecting) => "reconnecting",
+                        _ => "buffering",
+                    }),
+                    overlay,
+                ));
             }
             if self.show_stats && self.controls.stats {
                 base = base.push(self.stats_overlay(overlay, &localizer));
@@ -962,6 +1099,84 @@ impl VideoPlayer {
         }
 
         if self.controls.enabled && self.player.is_some() && self.controller.error().is_none() {
+            if (self.controls.tracks || self.controls.tools)
+                && self.show_tracks
+                && let Some(player) = &self.player
+            {
+                let mut column = Column::new().spacing(3);
+                if let Some(error) = self.controller.track_error() {
+                    column = column.push(
+                        text(format!("{} · {error}", localizer.text("track_error")))
+                            .size(13)
+                            .color(color(overlay.text)),
+                    );
+                }
+                if self.controls.tools {
+                    if !self.tools.message.is_empty() {
+                        column = column.push(
+                            text(self.tools.message.clone())
+                                .size(13)
+                                .color(color(overlay.text)),
+                        );
+                    }
+                    for (action, label) in self.tool_entries() {
+                        column = column.push(
+                            button(text(label).size(14).color(color(overlay.text)))
+                                .width(Length::Fill)
+                                .padding([6, 10])
+                                .style(move |theme, status| {
+                                    overlay_button_style(theme, status, overlay)
+                                })
+                                .on_press(VideoMessage::Media(action)),
+                        );
+                    }
+                }
+                if self.controls.tracks {
+                    for entry in config::tracks::menu(
+                        &player.video_info().tracks,
+                        player.active_tracks(),
+                        &localizer,
+                    ) {
+                        let label =
+                            text(entry.to_string())
+                                .size(14)
+                                .color(color(if entry.active {
+                                    pal.accent
+                                } else {
+                                    overlay.text
+                                }));
+                        column = column.push(
+                            button(label)
+                                .width(Length::Fill)
+                                .padding([6, 10])
+                                .style(move |theme, status| {
+                                    overlay_button_style(theme, status, overlay)
+                                })
+                                .on_press(VideoMessage::SelectTrack(entry.track)),
+                        );
+                    }
+                }
+                let panel = container(iced_widget::scrollable(column))
+                    .padding(6)
+                    .max_width(380)
+                    .max_height(300)
+                    .style(move |_| {
+                        container::Style::default()
+                            .background(Color::from_rgba(0.05, 0.05, 0.06, 0.96))
+                    });
+                let position = match self.controls.position {
+                    ControlPosition::Bottom => alignment::Vertical::Bottom,
+                    ControlPosition::Top => alignment::Vertical::Top,
+                };
+                base = base.push(
+                    container(panel)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(alignment::Horizontal::Right)
+                        .align_y(position)
+                        .padding([62. * self.controls.scale, 8.]),
+                );
+            }
             let controls = self.controls.clone();
             let compact_width = controls.compact_width;
             let controls_layer: Element<'_, VideoMessage, iced_widget::Theme, R> =
@@ -989,7 +1204,7 @@ impl VideoPlayer {
                 })
                 .into();
 
-            if controls.auto_hide {
+            if controls.auto_hide && !self.show_tracks {
                 return hover(base, controls_layer);
             }
             return iced_widget::stack![base, controls_layer]
@@ -1234,6 +1449,25 @@ impl VideoPlayer {
                 scale,
             ));
         }
+        if self.controls.tools
+            || self.controls.tracks
+                && config::tracks::available(&player.video_info().tracks, player.active_tracks())
+        {
+            bar = bar.push(
+                button(
+                    text(localizer.text(if self.controls.tools {
+                        "more"
+                    } else {
+                        "tracks"
+                    }))
+                    .size(13. * scale)
+                    .color(color(overlay.text)),
+                )
+                .padding([5. * scale, 8. * scale])
+                .style(move |theme, status| overlay_button_style(theme, status, overlay))
+                .on_press(VideoMessage::ToggleTracks),
+            );
+        }
         if self.controls.speed {
             let selected = Speed(player.speed());
             let overlay_style = overlay;
@@ -1368,15 +1602,7 @@ impl VideoPlayer {
         let Some(source) = self.source.clone() else {
             return Ok(());
         };
-        let input = MediaInput::open_with_options(&source.request.source, &source.request.media);
-        match input.and_then(|input| {
-            source.request.selection.select_on_device(
-                input,
-                &device,
-                &queue,
-                source.request.options,
-            )
-        }) {
+        match Session::open(&source.request, &device, &queue, self.background) {
             Ok(mut player) => {
                 let events = self.controller.take_events();
                 let mut controller = PlaybackController::new();
@@ -1406,9 +1632,12 @@ impl VideoPlayer {
         let Some(player) = &mut self.player else {
             return Ok(());
         };
-        if let Err(error) = self.widget.update(player) {
+        if let Err(error) = self.widget.update_session(player) {
             self.controller.fail(HookError::from(&error));
             return Err(error);
+        }
+        if let Some((track, result)) = player.track_result() {
+            self.controller.record_track_change(track, &result);
         }
         if player.is_finished() {
             player.pause();
@@ -1417,6 +1646,7 @@ impl VideoPlayer {
         let finished = player.is_finished();
         let delivered = player.playback_info().delivered_video_frames;
         self.controller.sync_events(status, finished, delivered);
+        self.advance_playlist()?;
         Ok(())
     }
 }

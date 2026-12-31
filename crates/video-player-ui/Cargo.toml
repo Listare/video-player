@@ -10,7 +10,7 @@ doc = false
 iced = ["dep:iced_widget"]
 
 [dependencies]
-video-player-core = { path = "../video-player-core" }
+video-player-core = { default-features = false, path = "../video-player-core" }
 # Keep Icon::view available without an extension trait for iced applications.
 iced_widget = { version = "0.14.2", optional = true, default-features = false, features = ["svg"] }
 fluent-bundle = "0.16"

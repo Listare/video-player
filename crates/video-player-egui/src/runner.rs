@@ -48,6 +48,8 @@ pub type CustomUi = Box<
 
 /// Configuration for the built-in egui runner.
 pub struct RunnerOptions {
+    /// Run media I/O and decoding on a worker using the first presentation adapter.
+    pub background: bool,
     /// Initial window title before any title callback runs.
     pub title: String,
     /// Initial logical window width and height.
@@ -84,6 +86,7 @@ impl Default for RunnerOptions {
             palette: None,
             overlay: OverlayColors::default(),
             custom_ui: None,
+            background: false,
             selection_hooks: None,
             title_provider: None,
             source_provider: None,
@@ -283,7 +286,10 @@ fn start(
     let instance = wgpu::Instance::new(descriptor);
     let surface = instance.create_surface(window.clone())?;
     let adapters = pollster::block_on(request.selection.surface_adapters(&instance, &surface))?;
-    let (adapter, player, device, queue) = if source_provider.is_some() {
+    if options.background && selection_hooks.is_some() {
+        return Err("custom selection hooks require synchronous mode".into());
+    }
+    let (adapter, player, device, queue) = if options.background || source_provider.is_some() {
         let adapter = adapters
             .first()
             .cloned()
@@ -354,11 +360,20 @@ fn start(
         egui_wgpu::RendererOptions::default(),
     );
 
-    let mut builder = VideoPlayer::builder().initial_state(options.initial.clone());
+    let mut builder = VideoPlayer::builder()
+        .background(options.background)
+        .initial_state(options.initial.clone());
     if let Some(player) = player {
         builder = builder.player(player).retry_source(request.clone());
     } else if let Some(provider) = source_provider {
         builder = builder.device(&device, &queue).source_provider(provider);
+    } else {
+        builder = builder
+            .device(&device, &queue)
+            .source(&request.source)
+            .media(request.media.clone())
+            .selection(request.selection)
+            .options(request.options);
     }
     let mut builder = builder
         .controls(options.controls.clone())
@@ -397,10 +412,7 @@ impl State {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(
-            self.video.player().expect("runner player is open").device(),
-            &self.config,
-        );
+        self.surface.configure(&self.device, &self.config);
     }
 
     fn ui(&mut self, root: &mut egui::Ui) -> Result<(), crate::Error> {

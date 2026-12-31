@@ -10,14 +10,15 @@ name = "video_player_egui"
 path = "src/lib.rs"
 
 [features]
-default = []
+default = ["audio"]
+audio = ["video-player-wgpu-30/audio"]
 runner = ["dep:pollster", "dep:winit", "dep:egui-winit"]
 tracing = ["video-player-wgpu-30/tracing", "dep:tracing"]
 
 [dependencies]
-video-player-ui = { path = "../video-player-ui" }
+video-player-ui = { default-features = false, path = "../video-player-ui" }
 pollster = { workspace = true, optional = true }
-video-player-wgpu-30 = { path = "../video-player-wgpu-30" }
+video-player-wgpu-30 = { default-features = false, path = "../video-player-wgpu-30" }
 egui = { version = "0.38.1", default-features = false }
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", optional = true, default-features = false, features = ["wayland", "x11"] }

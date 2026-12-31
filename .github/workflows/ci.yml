@@ -1,0 +1,50 @@
+name: Linux playback
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and software Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core libass-dev liblcms2-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers libxkbcommon-dev nasm
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
+          rustup default 1.95.0
+      - name: Build FFmpeg 9 shared libraries for the test formats
+        run: |
+          git clone --depth 1 --branch n9.0 https://github.com/FFmpeg/FFmpeg.git "$RUNNER_TEMP/ffmpeg"
+          cd "$RUNNER_TEMP/ffmpeg"
+          ./configure --prefix="$RUNNER_TEMP/av" --disable-static --enable-shared --disable-doc \
+            --disable-programs --disable-autodetect --disable-everything --enable-protocol=file,tcp,http \
+            --enable-demuxer=matroska,mov,wav,yuv4mpegpipe --enable-decoder=pgssub,pcm_s16le,ffv1,mpeg4,rawvideo,wrapped_avframe \
+            --enable-parser=mpeg4video --enable-filter=atempo,aresample
+          make -j2
+          make install
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/av/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/av/lib" >> "$GITHUB_ENV"
+      - name: Check both GUI and wgpu versions
+        run: |
+          cargo fmt --all -- --check
+          cargo check --locked --workspace --all-targets --all-features
+          cargo check --locked --no-default-features --features "egui iced runner" --lib
+          cargo test --locked --workspace --all-features --lib
+      - name: Decode generated media and render on Mesa
+        env:
+          VIDEO_PLAYER_TEST_GPU: 1
+          VIDEO_PLAYER_TEST_AUDIO: 1
+          VIDEO_PLAYER_TEST_OUTPUT: pulse
+        run: |
+          export ALSA_CONFIG_PATH="$RUNNER_TEMP/null.asoundrc"
+          echo 'pcm.!default { type null } pcm.pulse { type null }' > "$ALSA_CONFIG_PATH"
+          export VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+          test -f "$VK_DRIVER_FILES"
+          cargo test -p video-player-core --lib surround_negotiation -- --ignored
+          scripts/test-media.sh

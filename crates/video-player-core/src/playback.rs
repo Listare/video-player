@@ -54,12 +54,18 @@ pub struct VideoFrameInfo {
     pub width: u32,
     /// Visible height in pixels after cropping.
     pub height: u32,
+    /// Pixel aspect ratio, with unknown ratios normalized to 1:1.
+    pub sample_aspect_ratio: (u32, u32),
+    /// Clockwise display rotation in degrees.
+    pub rotation: u16,
+    /// Reflect horizontally after rotation.
+    pub mirrored: bool,
     /// Decode and transfer path that produced this frame.
     pub path: DecodeMethod,
 }
 
 /// Bytes received by the demuxer and recent playback input rates.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct InputStats {
     /// Compressed video packet payload read from the demuxer, excluding decoder retries.
     pub video_packet_bytes: u64,

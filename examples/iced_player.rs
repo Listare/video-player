@@ -69,13 +69,19 @@ fn main() -> anyhow::Result<()> {
         .init();
     let args = Cli::parse();
     let media = InputOptions {
+        display_profile: None,
         options: args.media.ffmpeg_options,
         referer: args.media.referer,
         user_agent: args.media.user_agent,
         headers: args.media.headers,
+        subtitle_file: args.media.subtitle_file,
+        subtitle_stream: args.media.subtitle_stream,
+        cancellation: None,
+        video_stream: args.media.video_stream,
+        audio_stream: args.media.audio_stream,
     };
     let options = PlayerOptions {
-        audio: !args.media.mute,
+        audio: cfg!(feature = "audio") && !args.media.mute,
         ..Default::default()
     };
     let request = PlayerRequest::new(args.media.source)

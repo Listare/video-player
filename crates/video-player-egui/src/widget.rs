@@ -9,6 +9,7 @@ use video_player_wgpu_30::{Error, Player, VideoFrame, VideoRect};
 #[derive(Default)]
 pub struct VideoWidget {
     frame: Option<VideoFrame>,
+    overlay: Option<(std::sync::Arc<VideoFrame>, ::egui::TextureId)>,
     textures: VecDeque<(wgpu::Texture, ::egui::TextureId)>,
 }
 
@@ -22,7 +23,32 @@ impl VideoWidget {
         if let Some(frame) = player.update()? {
             self.set_frame(frame, player.device(), renderer);
         }
+        self.set_overlay(player.subtitle_frame(), player.device(), renderer);
         Ok(player.is_playing() && !player.is_finished())
+    }
+
+    pub(crate) fn frame(&self) -> Option<&VideoFrame> {
+        self.frame.as_ref()
+    }
+    pub(crate) fn set_overlay(
+        &mut self,
+        overlay: Option<std::sync::Arc<VideoFrame>>,
+        device: &wgpu::Device,
+        renderer: &mut egui_wgpu::Renderer,
+    ) {
+        if self.overlay.as_ref().map(|v| &v.0.texture) == overlay.as_ref().map(|f| &f.texture) {
+            return;
+        }
+        if let Some((_, id)) = self.overlay.take() {
+            renderer.free_texture(&id);
+        }
+        if let Some(frame) = overlay {
+            let view = frame.texture.create_view(&Default::default());
+            self.overlay = Some((
+                frame,
+                renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear),
+            ));
+        }
     }
 
     /// Install a frame produced on the renderer's wgpu device.
@@ -68,9 +94,9 @@ impl VideoWidget {
         {
             let rectangle =
                 VideoRect::new(bounds.min.x, bounds.min.y, bounds.width(), bounds.height())
-                    .fit(frame.texture.width(), frame.texture.height());
-            ui.painter().image(
-                *id,
+                    .fit_frame(frame);
+            let mut mesh = ::egui::Mesh::with_texture(*id);
+            mesh.add_rect_with_uv(
                 ::egui::Rect::from_min_size(
                     ::egui::pos2(rectangle.x, rectangle.y),
                     ::egui::vec2(rectangle.width, rectangle.height),
@@ -78,6 +104,22 @@ impl VideoWidget {
                 ::egui::Rect::from_min_max(::egui::Pos2::ZERO, ::egui::pos2(1.0, 1.0)),
                 ::egui::Color32::WHITE,
             );
+            for vertex in &mut mesh.vertices {
+                let (u, v) = frame.texture_uv(vertex.uv.x, vertex.uv.y);
+                vertex.uv = ::egui::pos2(u, v);
+            }
+            ui.painter().add(mesh);
+            if let Some((_, id)) = &self.overlay {
+                ui.painter().image(
+                    *id,
+                    ::egui::Rect::from_min_size(
+                        ::egui::pos2(rectangle.x, rectangle.y),
+                        ::egui::vec2(rectangle.width, rectangle.height),
+                    ),
+                    ::egui::Rect::from_min_max(::egui::Pos2::ZERO, ::egui::pos2(1., 1.)),
+                    ::egui::Color32::WHITE,
+                );
+            }
         }
     }
 
@@ -90,6 +132,9 @@ impl VideoWidget {
     /// Free native texture registrations in `renderer` while keeping the
     /// current frame.
     pub fn clear_textures(&mut self, renderer: &mut egui_wgpu::Renderer) {
+        if let Some((_, id)) = self.overlay.take() {
+            renderer.free_texture(&id);
+        }
         for (_, id) in self.textures.drain(..) {
             renderer.free_texture(&id);
         }

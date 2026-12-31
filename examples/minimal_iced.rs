@@ -23,7 +23,7 @@ struct Cli {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let request = PlayerRequest::new(cli.source);
-    runner::run(request, || {
+    runner::run_background(request, || {
         iced::application(App::new, App::update, App::view)
             .title(|_: &App| "video-player — iced".into())
             .subscription(App::subscription)
@@ -60,21 +60,19 @@ impl App {
             Message::Poll => {
                 if self.video.is_none()
                     && self.error.is_none()
-                    && let Some(prepared) = runner::take_player()
+                    && let Some(request) = runner::request()
                 {
-                    match prepared {
-                        Ok(player) => {
-                            match VideoPlayer::builder()
-                                .player(player)
-                                .retry_source(runner::request().expect("runner request"))
-                                .initial_state(InitialState::playing())
-                                .build()
-                            {
-                                Ok(video) => self.video = Some(video),
-                                Err(error) => self.error = Some(error.to_string()),
-                            }
-                        }
-                        Err(error) => self.error = Some(error),
+                    match VideoPlayer::builder()
+                        .background(true)
+                        .source(request.source)
+                        .media(request.media)
+                        .selection(request.selection)
+                        .options(request.options)
+                        .initial_state(InitialState::playing())
+                        .build()
+                    {
+                        Ok(video) => self.video = Some(video),
+                        Err(error) => self.error = Some(error.to_string()),
                     }
                 }
             }

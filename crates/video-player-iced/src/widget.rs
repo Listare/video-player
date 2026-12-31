@@ -16,6 +16,7 @@ use video_player_wgpu_27::{Error, Player, VideoFrame, VideoPassLayout, VideoRect
 pub struct VideoWidget {
     gpu: Arc<OnceLock<(wgpu::Device, wgpu::Queue)>>,
     frame: Option<(wgpu::Device, Arc<VideoFrame>)>,
+    overlay: Option<Arc<VideoFrame>>,
 }
 
 impl VideoWidget {
@@ -36,6 +37,25 @@ impl VideoWidget {
         self.frame = None;
     }
 
+    pub(crate) fn frame(&self) -> Option<&VideoFrame> {
+        self.frame.as_ref().map(|(_, f)| f.as_ref())
+    }
+    pub(crate) fn update_session(&mut self, player: &mut crate::Session) -> Result<(), Error> {
+        if let Some(local) = player.player_mut() {
+            return self.update(local).map(|_| ());
+        }
+        if let Some((device, _)) = self.gpu()
+            && device != player.device()
+        {
+            return Err(Error::Configuration("player must use the iced wgpu device"));
+        }
+        if let Some(frame) = player.update()? {
+            self.frame = Some((player.device().clone(), Arc::new(frame)));
+        }
+        self.overlay = player.subtitle_frame();
+        Ok(())
+    }
+
     /// Pump from an iced update message. Returns whether playback needs more ticks.
     /// The player must use the same wgpu device as the iced renderer.
     pub fn update(&mut self, player: &mut Player) -> Result<bool, Error> {
@@ -47,17 +67,19 @@ impl VideoWidget {
         if let Some(frame) = player.update()? {
             self.frame = Some((player.device().clone(), Arc::new(frame)));
         }
+        self.overlay = player.subtitle_frame();
         Ok(player.is_playing() && !player.is_finished())
     }
 
     /// A centered, aspect-fitted video. Mount this before opening the player
     /// so the primitive can obtain the renderer's device and queue.
     pub fn view<Message>(&self, width: Length, height: Length) -> Shader<Message, &Self> {
-        let (frame_width, frame_height) = self.frame.as_ref().map_or((1, 1), |(_, frame)| {
-            (frame.texture.width(), frame.texture.height())
-        });
+        let (frame_width, frame_height) = self
+            .frame
+            .as_ref()
+            .map_or((1., 1.), |(_, frame)| frame.display_size());
         let natural_length = |length, pixels| match length {
-            Length::Shrink => Length::Fixed(pixels as f32),
+            Length::Shrink => Length::Fixed(pixels),
             length => length,
         };
         Shader::new(self)
@@ -74,6 +96,7 @@ impl<Message> Program<Message> for VideoWidget {
         VideoPrimitive {
             gpu: Arc::clone(&self.gpu),
             frame: self.frame.clone(),
+            overlay: self.overlay.clone(),
             viewport: VideoRect::new(0.0, 0.0, bounds.width, bounds.height),
         }
     }
@@ -83,6 +106,7 @@ impl<Message> Program<Message> for VideoWidget {
 pub struct VideoPrimitive {
     gpu: Arc<OnceLock<(wgpu::Device, wgpu::Queue)>>,
     frame: Option<(wgpu::Device, Arc<VideoFrame>)>,
+    overlay: Option<Arc<VideoFrame>>,
     viewport: VideoRect,
 }
 
@@ -141,10 +165,13 @@ impl Primitive for VideoPrimitive {
             // iced sets a viewport for the entire widget and a scissor for
             // its visible portion. Fit in the viewport so clipping does not
             // stretch or reposition the picture.
-            let rect = self
-                .viewport
-                .fit(frame.texture.width(), frame.texture.height());
+            let rect = self.viewport.fit_frame(frame);
             if let Ok(draw) = pipeline.renderer.prepare(frame, rect, self.viewport) {
+                draw.draw_last(pass);
+            }
+            if let Some(overlay) = &self.overlay
+                && let Ok(draw) = pipeline.renderer.prepare(overlay, rect, self.viewport)
+            {
                 draw.draw_last(pass);
             }
         }

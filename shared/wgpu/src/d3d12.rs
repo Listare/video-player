@@ -82,24 +82,6 @@ pub(crate) fn enumerate_adapters(preferred_luid: Option<(u32, i32)>) -> Vec<Dxgi
     adapters.into_iter().map(|(adapter, _)| adapter).collect()
 }
 
-#[cfg(any(feature = "tracing", test))]
-pub(crate) fn adapter_name(device: &wgpu::Device) -> Option<String> {
-    let hal = unsafe { device.as_hal::<Api>() }?;
-    let luid = unsafe { hal.raw_device().GetAdapterLuid() };
-    let factory: dxgi_api::IDXGIFactory4 = unsafe { dxgi_api::CreateDXGIFactory1() }.ok()?;
-    let adapter: dxgi_api::IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(luid) }.ok()?;
-    let desc = unsafe { adapter.GetDesc1() }.ok()?;
-    let len = desc
-        .Description
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(desc.Description.len());
-    let name = String::from_utf16_lossy(&desc.Description[..len])
-        .trim()
-        .to_owned();
-    (!name.is_empty()).then_some(name)
-}
-
 pub(crate) struct Frame {
     pub texture: wgpu::Texture,
     pub layer: u32,

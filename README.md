@@ -1,8 +1,10 @@
 # video-player
 
-Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`libavutil`、`libswresample` 和 `libswscale`。视频输出为可供应用采样的 wgpu RGBA8 纹理，音频由 rodio 播放。
+Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`libavutil`、`libswresample` 和 `libswscale`。视频输出为可供应用采样的 wgpu RGBA8 或 RGB10A2 纹理，默认音频输出依赖 rodio 和包含 atempo 的 FFmpeg 9 `libavfilter`。
 
-播放器和后台候选共用一个输出设备，各自使用独立的音频队列。最后一个播放器关闭后保留输出流 5 秒，便于切换或重连。Linux 打开输出流时通过可选的 `pw-metadata` 查询 PipeWire 时钟，优先使用非零的 `clock.force-rate`，其次使用 `clock.rate`。查询失败时先尝试 48 kHz，设备不接受时回退到 rodio 默认配置。正常倍速下 FFmpeg 直接转换到 rodio 协商的输出采样率。独立使用 core 时可通过 `Decoder::audio_at_rate` 指定采样率，原有 `Decoder::audio` 仍输出 48 kHz。
+根 crate 声明 Rust 1.95 为最低版本，与 egui 依赖一致。目前支持 x86-64 Linux 和 Windows。macOS 和 ARM Linux 暂不支持。
+
+选择同一输出名称和声道偏好的播放器和后台候选共享输出流，各自使用独立的音频队列。最后一个播放器关闭后保留输出流 5 秒，便于切换或重连。Linux 打开输出流时通过可选的 `pw-metadata` 查询 PipeWire 时钟，优先使用非零的 `clock.force-rate`，其次使用 `clock.rate`。查询失败时先尝试 48 kHz，设备不接受时回退到 rodio 默认配置。正常倍速下 FFmpeg 直接转换到 rodio 协商的输出采样率。独立使用 core 时可通过 `Decoder::audio_at_rate` 指定采样率，原有 `Decoder::audio` 仍输出 48 kHz。
 
 ## 工作区结构
 
@@ -21,6 +23,10 @@ Rust 播放器库。动态链接 FFmpeg 9 的 `libavformat`、`libavcodec`、`li
 
 | feature | 启用的子 crate / 重导出模块 |
 | --- | --- |
+| `audio` | 默认启用。关闭后不链接 rodio 和 libavfilter，仍可在 core 中解码音频样本 |
+| `ass` | 用 libass 渲染 ASS 字幕。需通过 pkg-config 找到 libass 开发包 |
+| `icc` | 用 Little CMS 2 生成显示器校正表。需通过 pkg-config 找到 lcms2 开发包 |
+| `serde` | 为续播快照实现 Serialize 和 Deserialize |
 | `core` | `video-player-core`，重导出到 `video_player` 根模块 |
 | `wgpu-27` | `video-player-wgpu-27`，重导出为 `video_player::wgpu27` |
 | `wgpu-30` | `video-player-wgpu-30`，重导出为 `video_player::wgpu30` |
@@ -33,7 +39,7 @@ wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egu
 
 ## 硬解与零拷贝
 
-`PlayerOptions` 只控制音频、音量和缓冲。手动打开时传入一个 `DecodeMethod`，失败直接返回错误。自动选择使用 `SelectionOptions::select_player` 或 `SelectionOptions::select_on_device`。选择层先尝试零拷贝，再尝试硬解回读，最后尝试软解。每次尝试都要成功渲染首帧。通过 `MediaInput::capabilities().backends()` 可枚举当前 FFmpeg 构建为该视频编码提供的 `HW_DEVICE_CTX` 后端，设备和驱动是否可用还需实际试解。
+`PlayerOptions` 控制输出编码、音频、音量和缓冲。手动打开时传入一个 `DecodeMethod`，失败直接返回错误。自动选择使用 `SelectionOptions::select_player` 或 `SelectionOptions::select_on_device`。选择层先尝试零拷贝，再尝试硬解回读，最后尝试软解。每次尝试都要成功渲染首帧。通过 `MediaInput::capabilities().backends()` 可枚举当前 FFmpeg 构建为该视频编码提供的 `HW_DEVICE_CTX` 后端，设备和驱动是否可用还需实际试解。
 
 `HardwareBackend` 覆盖 FFmpeg 9 的 vdpau、cuda、vaapi、dxva2、qsv、videotoolbox、d3d11va、drm、opencl、mediacodec、vulkan、d3d12va、amf、ohcodec。部分设备类型仅用于滤镜或编码。回读依赖 FFmpeg 支持将对应硬件帧传到系统内存。wgpu 零拷贝需要下表中的互操作能力，Linux 也会尝试直接映射其他后端的 DRM PRIME 帧。没有兼容导入方式时，强制零拷贝会失败。
 
@@ -41,7 +47,7 @@ wgpu 版本 crate 只为当前 GUI 库需要的 wgpu 主版本提供实现：egu
 
 | 后端 | 适用平台 | 解码帧到 wgpu 的路径 |
 | --- | --- | --- |
-| `Vulkan` | Linux、Windows | Vulkan 1.3 上共享同一个 Vulkan 设备。支持的 NV12 解码图像由 wgpu 直接采样，GPU 渲染为 RGBA |
+| `Vulkan` | Linux、Windows | Vulkan 1.3 上共享同一个 Vulkan 设备。兼容的 NV12 和 P010 解码图像由 wgpu 直接采样，GPU 渲染为 RGBA |
 | `Vaapi` | Linux | 通过 DMA-BUF 将兼容的 NV12 或 P010 解码表面导入 Vulkan 1.2 设备，在 GPU 上转换为 RGBA |
 | `D3d12` | Windows | 与 wgpu 的 DX12 后端共享 D3D12 设备，直接采样兼容的 NV12 或 P010 解码纹理，在 GPU 上转换为 RGBA |
 
@@ -81,7 +87,7 @@ let request = PlayerRequest::new("video.mp4").selection(SelectionOptions {
 
 ## 文档
 
-完整 API 文档统一在 `video_player` 下。默认 feature 为空，生成本地文档时请启用全部 feature。
+完整 API 文档统一在 `video_player` 下。默认仅启用 `audio`，生成本地文档时请启用全部 feature。
 
 ```sh
 cargo doc -p video-player --all-features --no-deps --open
@@ -99,7 +105,8 @@ cargo doc -p video-player --all-features --no-deps --open
 - **Windows** 使用 MSVC Rust 工具链和 Vulkan SDK，设置 `FFMPEG_DIR` 为 FFmpeg 9 共享开发包目录，目录下应有 `include` 和含导入库的 `lib`。把含 FFmpeg DLL 的目录加入 `PATH`。D3D12 Video 需要启用 D3D12VA 的 FFmpeg 和支持相应视频格式的驱动。Vulkan SDK 提供编译所需的头文件，D3D12 Video 播放无需 Vulkan Video 扩展。
 
 ```sh
-cargo check --all-targets --features "egui iced window tracing"
+cargo check --all-targets --features "egui iced runner tracing"
+cargo check --no-default-features --features "egui iced runner" --lib
 cargo run --features "wgpu-30 tracing" --example play -- video.mp4
 cargo run --features "wgpu-30 tracing" --example play -- "https://example.com/video.mp4"
 # 开箱即用的最小运行器
@@ -206,9 +213,104 @@ match error.ffmpeg_kind() {
 
 本地文件路径错误和已识别的硬解错误仍分别通过 `Error::Io` 和 `Error::Hardware` 返回。
 
+## 选轨、字幕和显示
+
+`MediaInput::video()` 和 `Player::video_info()` 提供容器标题、视频码率、帧率分数、色彩标签、像素宽高比、旋转、轨道列表和章节。轨道索引是容器内从零开始的全局索引，可用 `ffprobe -show_streams` 查看。打开时可指定 `InputOptions.video_stream`、`audio_stream`、`subtitle_stream` 或 `subtitle_file`。纯音频的 `video().index` 为 `None`，需开启音频输出，wgpu 使用一张黑色占位纹理。
+
+```sh
+cargo run --features "egui tracing" --example egui_player -- film.mkv --audio-stream 2 --subtitle-stream 3
+cargo run --features "iced runner tracing" --example iced_player -- film.mp4 --subtitle-file film.srt
+```
+
+egui 在有可选项时显示「轨道」菜单，iced 将轨道列在「更多」里。菜单标记当前选择，并列出轨道索引、语言、标题、编码和音频声道数。可以切换内嵌文本和位图字幕、关闭字幕或恢复打开时加载的外挂字幕。用 `controls.with_tracks(false)` 隐藏选轨入口。
+
+- 通过 `player.active_tracks()` 查询当前选择，调用 `player.select_track(Track::Audio(2))` 切换到全局索引 2。其他选项包括 `Track::Video(i)`、`Track::Subtitle(i)`、`Track::SubtitlesOff` 和 `Track::ExternalSubtitle`。后台线程接受 `PlaybackCommand::SelectTrack(track)`，从 `WorkerUpdate.tracks` 读取结果。
+- 在可定位输入上，切换音视频轨或内嵌字幕会同步定位到当前播放位置，保留暂停状态、音量、倍速和循环设置。继续调用 `update()` 直到定位完成。切换视频轨沿用当前设备，实际解码仍取决于设备对新编码和格式的支持。未启用音频输出时不能切换音轨。
+- 在不可定位的直播源上，只能切换字幕。选择内嵌字幕后从下一个匹配的字幕包开始显示。关闭字幕和恢复外挂字幕均不触发跳转。
+- 切轨成功时核心发送 `PlayerEvent::TrackChanged`。GUI 通过 `PlaybackEvent::TrackChanged` 和 `PlaybackEvent::TrackChangeFailed` 报告结果。索引无效或新解码器打开失败时保留原选择。
+
+两个高层 GUI 组件按播放时钟叠加字幕。支持 UTF-8 外挂 SRT、标准 ASS Dialogue，以及带时间戳和持续时间的内嵌 SubRip、ASS、WebVTT、MOV_TEXT 和文本包。一次选择一条字幕。启用 `ass` 后，libass 处理外挂和内嵌 ASS 的字体、样式、定位与动画，并读取容器中的 TTF 和 OTF 附件。未启用时回退为文本。FFmpeg 提供相应解码器时，可选择内嵌 PGS、DVD 和 DVB 位图字幕。可定位输入在启用内嵌字幕时从目标前 10 秒开始预读，切轨和跳转可恢复跨越目标的字幕。起点更早且未被解复用器重发的长字幕仍可能缺失。预读会增加定位耗时。
+
+自绘界面用 `Player::subtitle_text()` 取当前文本，调用 `Player::subtitle_frame()` 获取预乘透明度的 RGBA 字幕图层，按视频显示矩形叠加。后台模式对应 `WorkerUpdate.subtitle` 和 `overlay`。底层 `play` 示例只绘制视频。
+
+`VideoFrame.texture` 保留裁剪后的像素。自绘时使用 `VideoRect::fit_frame` 配合 `VideoRenderer::prepare`，或直接使用 `display_size()` 和 `texture_uv()`。支持非方形像素、90°、180°、270° 旋转及镜像组合。先旋转，再按 `mirrored` 水平翻转。视频显示和截图均不支持任意角度旋转。
+
+常用的 YUV420P、YUV420P10LE、NV12 和 P010 可上传 Y、UV 平面，在 GPU 上和硬解导入帧共用转换着色器。其他软解格式回退到 swscale。着色器支持 BT.2020 原色转换、PQ 和 HLG 到 SDR 的固定曲线映射，HLG 使用 1000 nit 参考峰值。通过 `PlayerOptions.output` 选择输出。10 位和 ICC 校正需要上述 GPU 平面转换路径，遇到只能通过 swscale 转 RGBA8 的输入会返回配置错误。
+
+- `VideoOutput::Sdr8` 默认输出 RGBA8，`Sdr10` 输出 RGB10A2，两者都将 HDR 映射到 SDR。
+- `VideoOutput::Passthrough10` 输出 RGB10A2，保留源原色和传递函数，跳过 SDR 映射和 ICC 校正。`VideoFrame.source_color` 提供 FFmpeg 原色和传递函数编号，`VideoFrame.hdr` 传递母版显示器原色、白点、亮度、MaxCLL 和 MaxFALL。逐帧数据优先，缺失时读取流级数据。仅支持静态元数据。应用需要选择匹配的非 sRGB HDR 显示面，并将元数据提交给平台。内置 GUI 窗口不会自动开启系统 HDR。直通模式的 PNG 截图保留源编码数值并量化到 8 位。
+- 启用 `icc` 后，设置 `InputOptions.display_profile = Some(DisplayProfile::from_icc(&bytes)?)`。从可信 RGB 显示器配置生成 33³ 查找表，在 GPU 上对 SDR 色值做三线性插值。应用负责选择当前显示器对应的配置。
+
+## 播放控制与后台集成
+
+- `Player::set_speed` 支持 0.25× 到 4×。非原速音频用 FFmpeg 的 `atempo` 保持音高，超出 0.5× 到 2× 时串联两级。已排队的音频仍按原速消耗。`PlayerOptions.audio_layout` 默认跟随设备。可请求 `AudioLayout::Stereo`、`Surround51` 或 `Surround71`。按 7.1、5.1、立体声顺序从请求的规格向下尝试，最后回退到设备配置。`Player::audio_channels()` 返回混音器声道数。core 的 `audio_interleaved` 支持 2、6、8 声道，采用 FFmpeg 默认布局。
+- 可定位的文件支持 `step_forward()`、`seek_chapter(index)` 和 `set_repeat()`，循环策略可选 `Repeat::Off`、`Repeat::All` 或 `Repeat::Segment(a, b)`。逐帧时播放器暂停，继续调用 `update()` 直到定位完成。区间循环由播放时钟触发，精度受更新频率和音频缓冲影响。
+- `frame.screenshot_png(player.device(), player.queue())` 同步读回按显示方向和像素比例校正的 PNG 字节，不含界面或字幕。`video_player::export_clip(source, destination, start, end)` 调用系统 `ffmpeg`，将本地文件的音视频流复制到新的 `.mkv`，不会覆盖已有文件。起点可能提前到关键帧，导出会等待子进程完成。
+- `Player::on_event` 在更新线程同步报告首帧、几何变化、状态、错误和交付帧所在更新的总耗时。该耗时包含解复用和渲染，不等同于独立 GPU 计时。
+- 只需后台探测时调用 `video_player::MediaProbe::start(path, options)` 并轮询 `try_finish()`，再用对应 wgpu 模块的 `MediaInput::from_core` 接管结果。`InputOptions.cancellation` 可提供共享的 `CancellationToken`。FFmpeg 在检查中断回调时停止 I/O，取消不保证立刻打断驱动调用。
+
+使用已有 wgpu 设备时，`PlaybackWorker` 可将打开、选择、解码、音频和纹理转换移到专用线程。句柄实现 `Send + Sync`，默认暂停。以下代码使用 wgpu 30，wgpu 27 的接口相同。
+
+```rust,ignore
+use video_player::wgpu30::{PlaybackCommand, PlaybackWorker, PlayerRequest};
+
+let worker = PlaybackWorker::start(PlayerRequest::new("film.mkv"), &device, &queue)?;
+worker.send(PlaybackCommand::Play)?;
+
+// 在每次重绘时轮询，保留最近的纹理直到绘制命令提交。
+let update = worker.poll();
+if let Some(error) = update.error {
+    return Err(error.into());
+}
+if let Some(frame) = update.frame {
+    current_frame = Some(frame);
+}
+```
+
+`poll()` 返回阶段、媒体元数据、播放快照和字幕，只保留最新未取走的帧。命令队列容量为 32，满时 `send` 返回原命令。丢弃句柄会请求取消。后台选路使用 `select_on_device`，共享 Vulkan Video 专用设备仍走手动接口。后台切轨结果在 `track_result` 中返回，切换音频设备失败可读取 `audio_device_error`。
+
+`Playlist::new(requests, &device, &queue)` 打开首项，发送 `PlaybackCommand::Play` 后持续调用 `poll()` 即可在自然结束后自动进入下一项。可调用 `play_next()`、`play_at(index, position)`，已知时长的内容在内存中记录续播位置。每次切换使用独立取消令牌。
+
+`Playlist::snapshot()` 返回 `PlaylistSnapshot`。版本 1 包含 `version`、从零开始的 `current` 和按播放顺序排列的微秒数组 `positions_us`。启用 `serde` 后可序列化，例如 `{"version":1,"current":1,"positions_us":[0,1250000]}`。下次启动时用 `Playlist::from_snapshot(requests, &snapshot, &device, &queue)` 按原顺序恢复，初始暂停。版本、数量、索引或时间超出范围会返回错误。快照不包含路径、URL 或请求头。应用负责确认列表身份和顺序、存储位置与保存时机，库不自动读写续播记录。
+
+### GUI 播放工具
+
+egui 和 iced 的「更多」菜单提供章节、下一帧、单项循环、关闭循环和 PNG 截图。依次设置 A、B 后可循环区间或导出本地 MKV。截图同步完成，导出在后台进行，结果显示在菜单中。默认在工作目录创建带时间戳的新文件，可用 `VideoPlayer::set_output_directory` 指定已有目录。设置 `controls.tools = false` 可隐藏这些工具。
+
+打开组件后调用 `video.set_playlist(requests, None)?` 开始播放列表。菜单列出可跳转的条目，播放结束自动进入下一项。通过 `video.playlist_snapshot()` 取快照，`video.set_playlist(requests, Some(&snapshot))?` 恢复并播放。自定义控件可调用 `video.media_action(MediaAction::Step)?` 等同一组操作。
+
+### 双 GUI 后台模式
+
+- egui 运行器设置 `RunnerOptions { background: true, ..Default::default() }`。参考 [minimal_egui](examples/minimal_egui.rs)。
+- iced 使用 `runner::run_background`，通过 `runner::request()` 取得请求，使用 `VideoPlayer::builder().background(true).source(...)` 构建组件。首次渲染获得设备后再启动工作线程。参考 [minimal_iced](examples/minimal_iced.rs)。
+- 嵌入已有渲染器时，两个前端均可使用 `.background(true).source(path).device(&device, &queue)`。后台线程负责媒体打开、试解、更新、定位和切轨。窗口和渲染设备初始化仍在前台进行。运行器选择首个可呈现的适配器，解码选路限定在已创建的渲染设备上。
+- `worker_stage()` 返回探测、准备、就绪、重连或停止阶段。用 `state()`、`video_info()` 和 `active_tracks()` 读取快照。后台模式的控制调用成功表示命令已排队，切轨完成或失败通过播放事件确认。继续驱动 GUI 更新以接收结果。
+- 换源或重试会取消旧任务。也可以调用 `cancel_background()`，再用 `retry()` 重开。GUI 为每次打开创建独立的子令牌，取消父令牌会中断所有子任务。
+- 默认同步模式保留直接传入 `.player(player)`、自定义选路钩子和需要借用原生播放器的回调。后台模式下 `player()`、`player_mut()` 返回 `None`。
+
+### HTTP 点播重连
+
+`PlaybackWorker` 和后台 GUI 在播放已知时长、可定位的 HTTP 或 HTTPS 输入时，会对临时输入错误尝试重连。每次打开一个播放项最多重试三次，分别等待 200、400 和 800 毫秒。通过 `WorkerStage::Reconnecting` 和 `WorkerUpdate.reconnects` 观察进度。重连复用原请求，恢复出错前的位置、播放或暂停状态、轨道、音量、输出设备、倍速和循环设置。
+
+正常播完、初次打开失败、认证失败、不可定位的直播和单纯的解码错误不触发这套重连。链接过期时可用 `SourceProvider` 获取新地址。退避期间可取消。正在进行的 FFmpeg 读操作仍依赖中断回调，网络超时可用 `rw_timeout` 配置。
+
+### 音频设备
+
+`audio_output_devices()` 显式枚举系统默认音频后端的输出名称。枚举可能阻塞，建议在设置面板打开时从后台调用。同名设备取第一个匹配项。关闭音频功能时返回空列表。
+
+- 已启用音频的 `Player` 和两个 GUI 组件支持 `set_audio_device(Some(name))`，传入 `None` 切回默认输出。用 `audio_device()` 查询请求的名称。新设备打开失败时保留原输出。
+- 后台可发送 `PlaybackCommand::AudioDevice(Some(name.into()))`。GUI 使用 `take_audio_device_error()` 读取异步切换错误。
+- 可定位输入切换时从当前位置重新缓冲。直播切换后从后续音频包继续，可能短暂静音。收到音频流错误回调后，播放器在下一次更新时尝试打开默认输出。当前未主动监听系统默认设备变化，默认输出也无法打开时需要重试。
+
+## 媒体回归测试
+
+`scripts/test-media.sh` 通过 Python 3 和本地 FFmpeg 命令生成临时多轨、章节、字幕、10 位 PQ、旋转和纯音频样本，并用本机 TCP 临时端口模拟不可定位的直播源。设置 `VIDEO_PLAYER_TEST_GPU=1` 后还会在 wgpu 27 和 30 上验证切轨、首帧、PNG、后台播放、播放列表、逐帧和区间循环，并运行双 GUI 无窗口测试、本机 HTTP 慢打开取消和断流重连测试。检测到 libass 时还测试 ASS 动画，Linux 上检测到 lcms2 时会测试已知 PQ 灰阶、10 位直通和线性显示器 ICC 校正。设置 `VIDEO_PLAYER_TEST_AUDIO=1` 可验证带音频输出的切轨及设备切换。用 `VIDEO_PLAYER_TEST_OUTPUT` 指定测试输出名。CI 使用 ALSA 虚拟输出和 Mesa 软件 Vulkan 驱动，物理 GPU 的零拷贝兼容性需要额外实机验证。
+
 ## FFmpeg 日志
 
 默认关闭 FFmpeg 日志。启用 `video-player/tracing` 后，日志会以 `ffmpeg` 为 target、按 FFmpeg 级别发送到应用的 tracing subscriber。应用可在打开播放器前安装全局 subscriber，再按 target 和级别过滤。播放器首次打开媒体时会安装进程级 FFmpeg 日志回调。
+
+自动选路只记录实际尝试、失败和选中的解码路径。构建候选列表时复用已有的 Vulkan 实例，不为日志创建额外实例或加载驱动。若只有 DX12 设备且没有可用的 Vulkan 适配器，尝试 Vulkan 回读时由 FFmpeg 选择默认设备。渲染初始化和实际试解仍可能加载对应驱动。
 
 播放示例在启用该功能时会安装 subscriber，并将日志输出到 stderr。
 
@@ -320,7 +422,7 @@ async fn open_file(adapter: &wgpu::Adapter) -> Result<Player, video_player::wgpu
 
 打开时处于暂停状态。每帧调用 `update()`，收到新纹理时更新显示，返回 `None` 时继续显示上一帧。输出纹理由播放器内部的纹理池提供：只要 `VideoFrame` 还活着，它的纹理内容就保持不变；一旦丢弃，纹理回到池中并可能被后续帧写入。所以显示中的那一帧必须一直持有，`examples/play.rs` 就是把当前 `VideoFrame` 存到下一帧到达时才替换，这样预读解码就不会写进屏幕上的纹理，稳态下也不再每帧分配新纹理。通过 `device()` 和 `queue()` 获取播放器使用的设备和队列。若已经有同设备的渲染资源，可使用 `VulkanDevice::request` 配合 `open_vulkan`，或用 `open_software` 接入普通 wgpu 设备。播放、暂停、音量、是否解码音频和预缓冲均可配置。静音且无需输出设备时设置 `audio: false`。
 
-Vulkan 零拷贝入口要求调用方串行化播放器更新与同一 Vulkan 设备上的相关队列提交。典型接法是在同一渲染线程调用 `update`、提交应用渲染命令并销毁播放器。硬解互操作在归还解码表面前同步等待 GPU 转换完成。颜色转换提供 SDR 矩阵和范围处理，暂未实现 HDR tone mapping。
+Vulkan 零拷贝入口要求调用方串行化播放器更新与同一 Vulkan 设备上的相关队列提交。典型接法是在同一渲染线程调用 `update`、提交应用渲染命令并销毁播放器。硬解互操作在归还解码表面前同步等待 GPU 转换完成。颜色映射范围见上文「选轨、字幕和显示」。
 
 ## 互操作参考
 
@@ -460,7 +562,7 @@ let mut video = VideoPlayer::builder()
 video.ui(ui, egui_wgpu_renderer)?;
 ```
 
-`ui()` / `show()` 内部调用 `Player::update`、注册纹理、绘制视频、占位/错误/重播层和控制条，并通过 `egui::Context::request_repaint_after` 安排下一次重绘；暂停且空闲时不会持续请求重绘。解码错误保存在组件内，`ui()` 渲染错误层和重试按钮，也可用 `error()` / `retry()` / `reopen()` / `set_source(...)` 查询和恢复。`clear(renderer)` 释放长期存活渲染器中的纹理注册。
+`ui()` / `show()` 内部调用 `Player::update` 或轮询后台快照、注册纹理、绘制视频、占位/错误/重播层和控制条，并通过 `egui::Context::request_repaint_after` 安排下一次重绘；暂停且空闲时不会持续请求重绘。解码错误保存在组件内，`ui()` 渲染错误层和重试按钮，也可用 `error()` / `retry()` / `reopen()` / `set_source(...)` 查询和恢复。`clear(renderer)` 释放长期存活渲染器中的纹理注册。
 
 egui 全屏通过 `ViewportCommand::Fullscreen` 实现。自带 runner 和 `egui_player` 示例会每帧用 `egui_winit::update_viewport_info` 填充 `RawInput.viewports`，并用 `egui_winit::process_viewport_commands` 处理 `output.viewport_output` 命令；自行集成 raw winit + egui-winit 时也需要做这两步（或使用 eframe），否则全屏等窗口命令不会生效。
 
@@ -537,7 +639,7 @@ iced 使用 iced 自身的文字渲染/系统字体栈，不需要该 Provider�
 
 ### Hook 扩展点
 
-详细设计见 `docs/hooks-design.md`。当前已实现：
+以下接口可用于刷新来源和定制界面。
 
 - **源刷新 `SourceProvider`**：用于临时 URL 过期重试。实现同步轮询接口，异步请求由应用在后台线程/channel 完成后供 Provider 轮询：
 
@@ -573,6 +675,6 @@ egui/iced 的 `VideoPlayerBuilder::source_provider(...)`、egui `RunnerOptions.s
 
 ### 线程与平台说明
 
-`Player` 内部的音频流非 `Send`，因此播放器打开、更新和销毁必须保持在事件循环/渲染线程。内置运行器遵守这一约束；启动阶段的打开/首帧试解也在该线程同步发生，界面在首帧前显示等待占位。Linux 需要 FFmpeg 9、Vulkan/VA-API 驱动和可访问的渲染节点；Windows 使用 FFMPEG_DIR 指向的 FFmpeg 9 共享开发包和 Vulkan SDK。自定义 compositor 可直接使用 `SelectionOptions::surface_adapters` / `SelectionOptions::select_player` 等库接口。
+`Player` 持有非 `Send` 的原生解码上下文。内置运行器默认在事件循环线程同步打开和试解首帧，可显式开启后台模式。可跨线程集成的接口见上文「播放控制与后台集成」。Linux 需要 FFmpeg 9、Vulkan/VA-API 驱动和可访问的渲染节点；Windows 使用 FFMPEG_DIR 指向的 FFmpeg 9 共享开发包和 Vulkan SDK。自定义 compositor 可直接使用 `SelectionOptions::surface_adapters` / `SelectionOptions::select_player` 等库接口。
 
 `VideoRenderer` 持有 presentation pipeline，并按裁剪坐标缓存矩形 uniform，按裁剪坐标和纹理缓存绑定组。缓存有固定上限。绘制在 pass 末尾时，`draw_last` 可省去恢复调用方绑定的命令。

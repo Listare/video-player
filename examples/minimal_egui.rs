@@ -18,7 +18,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let summary = video_player::egui::runner::run(
         video_player::egui::PlayerRequest::new(cli.source),
-        video_player::egui::runner::RunnerOptions::default(),
+        video_player::egui::runner::RunnerOptions {
+            background: true,
+            ..Default::default()
+        },
     )
     .map_err(|error| anyhow!("{error}"))?;
     println!("presented {} frames", summary.frames);

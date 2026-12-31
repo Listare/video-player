@@ -9,7 +9,6 @@ pub(super) struct DecodeBackend {
     pub node: Option<std::ffi::CString>,
     pub decode_config: Option<Arc<vulkan::DecodeConfig>>,
     pub device_key: String,
-    pub device_name: Option<String>,
     pub label: String,
 }
 
@@ -20,7 +19,6 @@ impl DecodeBackend {
             node: None,
             decode_config: None,
             device_key: format!("{:?}", method.backend()),
-            device_name: (method == DecodeMethod::Software).then(|| "CPU".to_owned()),
             label: format!("{method:?}"),
         }
     }
@@ -30,25 +28,13 @@ impl DecodeBackend {
         _device: &wgpu::Device,
         config: Option<Arc<vulkan::DecodeConfig>>,
     ) -> Self {
-        Self::new_with_device_name(method, _device, config, None)
-    }
-
-    fn new_with_device_name(
-        method: DecodeMethod,
-        _device: &wgpu::Device,
-        config: Option<Arc<vulkan::DecodeConfig>>,
-        renderer_name: Option<&str>,
-    ) -> Self {
         let mut candidate = Self::explicit(method);
         candidate.decode_config = config;
-        if method.is_zero_copy() {
-            candidate.device_name = renderer_name.map(str::to_owned);
-        }
         #[cfg(target_os = "linux")]
         if method.backend() == Some(HardwareBackend::Vaapi)
             && let Some(node) = crate::vaapi::render_node(_device)
         {
-            candidate.set_node(node, renderer_name);
+            candidate.set_node(node);
         }
         candidate
     }
@@ -68,19 +54,14 @@ impl DecodeBackend {
             node,
             decode_config: None,
             device_key,
-            device_name,
             label,
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn set_node(&mut self, node: std::ffi::CString, adapter_name: Option<&str>) {
+    fn set_node(&mut self, node: std::ffi::CString) {
         let node_str = node.to_string_lossy().into_owned();
         self.device_key = node_str.clone();
-        self.device_name = Some(match adapter_name {
-            Some(name) if !name.is_empty() => format!("{name} ({node_str})"),
-            _ => node_str,
-        });
         self.label = format!("{:?} {}", self.method, self.device_key);
         self.node = Some(node);
     }
@@ -113,11 +94,13 @@ impl DecodeBackend {
 }
 
 pub(super) fn methods(
-    caps: DecodeCapabilities,
+    backends: impl Iterator<Item = HardwareBackend>,
+    software: bool,
+    selection: SelectionOptions,
     import: impl Fn(HardwareBackend) -> bool,
 ) -> Vec<DecodeMethod> {
     let mut methods = Vec::new();
-    for backend in caps.backends() {
+    for backend in backends {
         #[cfg(windows)]
         if matches!(
             backend,
@@ -130,12 +113,14 @@ pub(super) fn methods(
         ) {
             continue;
         }
-        if import(backend) {
+        if selection.allows(DecodeMethod::ZeroCopy(backend)) && import(backend) {
             methods.push(DecodeMethod::ZeroCopy(backend));
         }
-        methods.push(DecodeMethod::Readback(backend));
+        if selection.allows(DecodeMethod::Readback(backend)) {
+            methods.push(DecodeMethod::Readback(backend));
+        }
     }
-    if caps.software {
+    if software && selection.software {
         methods.push(DecodeMethod::Software);
     }
     methods.sort_by_key(|&method| default_rank(method));
@@ -166,15 +151,7 @@ impl SelectionOptions {
         queue: &wgpu::Queue,
         options: PlayerOptions,
     ) -> Result<Player, Error> {
-        #[cfg(target_os = "linux")]
-        let adapters = if self.allows(DecodeMethod::Readback(HardwareBackend::Vaapi)) {
-            enumerate_adapters_sync(self)
-        } else {
-            Vec::new()
-        };
-        #[cfg(not(target_os = "linux"))]
-        let adapters = Vec::new();
-        self.prepare_on_target(input, device, queue, &adapters, options, None)
+        self.prepare_on_target(input, device, queue, &[], options, None)
             .map(PreparedPlayer::into_player)
     }
 
@@ -187,17 +164,7 @@ impl SelectionOptions {
         options: PlayerOptions,
         mut observer: Option<(&wgpu::Adapter, &mut dyn SelectionHooks)>,
     ) -> Result<PreparedPlayer, Error> {
-        #[cfg(any(feature = "tracing", test))]
-        let renderer_name = renderer_device_name(device, observer.as_ref().map(|(a, _)| *a));
-        #[cfg(not(any(feature = "tracing", test)))]
-        let renderer_name: Option<String> = None;
-        let mut candidates = candidates(
-            input.capabilities(),
-            device,
-            adapters,
-            self,
-            renderer_name.as_deref(),
-        );
+        let mut candidates = candidates(input.capabilities(), device, adapters, self);
         fn describe(adapter: &wgpu::Adapter, method: DecodeMethod) -> DecoderCandidate<'_> {
             DecoderCandidate {
                 adapter,
@@ -209,12 +176,6 @@ impl SelectionOptions {
             candidates.retain(|b| hooks.filter(&describe(adapter, b.method)));
             candidates.sort_by_key(|b| hooks.rank(&describe(adapter, b.method)));
         }
-        #[cfg(feature = "tracing")]
-        tracing::info!(
-            candidates = %format_grouped_candidates(&candidates),
-            runtime_monitoring = self.runtime.is_some(),
-            "Prepared decoder candidates"
-        );
         let mut last_error = Error::Hardware("no decoder matches the selection");
         for (index, backend) in candidates.iter().enumerate() {
             #[cfg(feature = "tracing")]
@@ -251,40 +212,6 @@ impl SelectionOptions {
     }
 }
 
-#[cfg(any(feature = "tracing", test))]
-fn renderer_device_name(device: &wgpu::Device, adapter: Option<&wgpu::Adapter>) -> Option<String> {
-    if let Some(adapter) = adapter {
-        let name = adapter.get_info().name;
-        if !name.is_empty() {
-            return Some(name);
-        }
-    }
-    #[cfg(windows)]
-    if let Some(name) = crate::d3d12::adapter_name(device) {
-        return Some(name);
-    }
-    crate::vulkan::adapter_name(device)
-}
-
-#[cfg(any(feature = "tracing", test))]
-pub(crate) fn format_grouped_candidates(candidates: &[DecodeBackend]) -> String {
-    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
-    for candidate in candidates {
-        let device = candidate.device_name.as_deref().unwrap_or("unknown");
-        let method = format!("{:?}", candidate.method);
-        if let Some((_, methods)) = groups.iter_mut().find(|(name, _)| *name == device) {
-            methods.push(method);
-        } else {
-            groups.push((device, vec![method]));
-        }
-    }
-    groups
-        .into_iter()
-        .map(|(device, methods)| format!("{device}: [{}]", methods.join(", ")))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 fn luid_key(luid: (u32, i32)) -> String {
     format!("luid:{:08x}:{:08x}", luid.1 as u32, luid.0)
 }
@@ -294,26 +221,11 @@ fn candidates(
     device: &wgpu::Device,
     _adapters: &[wgpu::Adapter],
     selection: SelectionOptions,
-    renderer_name: Option<&str>,
 ) -> Vec<DecodeBackend> {
     let mut result = Vec::new();
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut vk_devices = crate::vulkan::enumerate_physical_devices();
-
-    #[cfg(windows)]
-    let (dxgi_adapters, renderer_luid) = {
-        let renderer_luid = crate::d3d12::device_luid(device);
-        let mut adapters = crate::d3d12::enumerate_adapters(renderer_luid);
-        if let Some(luid) = renderer_luid {
-            adapters.sort_by_key(|a| usize::from(a.luid != luid));
-            vk_devices.sort_by_key(|d| usize::from(d.luid != Some(luid)));
-        }
-        (adapters, renderer_luid)
-    };
-
     // Shared Vulkan Video images require a VulkanDevice, which a plain
     // renderer device cannot supply.
-    for method in methods(caps, |backend| {
+    let allowed = methods(caps.backends(), caps.software, selection, |backend| {
         #[cfg(target_os = "linux")]
         {
             matches!(backend, HardwareBackend::Vaapi | HardwareBackend::Drm)
@@ -323,10 +235,42 @@ fn candidates(
         {
             cfg!(windows) && matches!(backend, HardwareBackend::D3d12 | HardwareBackend::D3d11va)
         }
-    })
-    .into_iter()
-    .filter(|&method| selection.allows(method))
-    {
+    });
+
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut vk_devices = if allowed.contains(&DecodeMethod::Readback(HardwareBackend::Vulkan)) {
+        crate::vulkan::enumerate_physical_devices(device, _adapters)
+    } else {
+        Vec::new()
+    };
+    #[cfg(windows)]
+    let (dxgi_adapters, renderer_luid) = {
+        let renderer_luid = crate::d3d12::device_luid(device);
+        let mut adapters = if allowed.iter().any(|m| {
+            matches!(
+                m.backend(),
+                Some(
+                    HardwareBackend::D3d12
+                        | HardwareBackend::D3d11va
+                        | HardwareBackend::Dxva2
+                        | HardwareBackend::Cuda
+                        | HardwareBackend::Qsv
+                        | HardwareBackend::Amf
+                )
+            )
+        }) {
+            crate::d3d12::enumerate_adapters(renderer_luid)
+        } else {
+            Vec::new()
+        };
+        if let Some(luid) = renderer_luid {
+            adapters.sort_by_key(|a| usize::from(a.luid != luid));
+            vk_devices.sort_by_key(|d| usize::from(d.luid != Some(luid)));
+        }
+        (adapters, renderer_luid)
+    };
+
+    for method in allowed {
         #[cfg(windows)]
         {
             const VENDOR_NVIDIA: u32 = 0x10de;
@@ -338,14 +282,12 @@ fn candidates(
                     let key = renderer_luid
                         .map(luid_key)
                         .unwrap_or_else(|| format!("{:?}", method.backend()));
-                    let name = renderer_luid
-                        .and_then(|luid| {
-                            dxgi_adapters
-                                .iter()
-                                .find(|a| a.luid == luid)
-                                .map(|a| a.name.clone())
-                        })
-                        .or_else(|| renderer_name.map(str::to_owned));
+                    let name = renderer_luid.and_then(|luid| {
+                        dxgi_adapters
+                            .iter()
+                            .find(|a| a.luid == luid)
+                            .map(|a| a.name.clone())
+                    });
                     result.push(DecodeBackend::with_device(method, None, key, name));
                     continue;
                 }
@@ -466,27 +408,26 @@ fn candidates(
             continue;
         }
 
-        result.push(DecodeBackend::new_with_device_name(
-            method,
-            device,
-            None,
-            renderer_name,
-        ));
+        result.push(DecodeBackend::new(method, device, None));
         #[cfg(target_os = "linux")]
         if method == DecodeMethod::Readback(HardwareBackend::Vaapi) {
-            for adapter in _adapters {
-                let Some(node) = crate::vaapi::adapter_render_node(adapter) else {
-                    continue;
-                };
+            let nodes = if _adapters.is_empty() {
+                crate::vaapi::render_nodes(device)
+            } else {
+                _adapters
+                    .iter()
+                    .filter_map(crate::vaapi::adapter_render_node)
+                    .collect()
+            };
+            for node in nodes {
                 if result
                     .iter()
                     .any(|c| c.method == method && c.node.as_ref() == Some(&node))
                 {
                     continue;
                 }
-                let adapter_name = adapter.get_info().name;
-                let mut other = DecodeBackend::new_with_device_name(method, device, None, None);
-                other.set_node(node, Some(&adapter_name));
+                let mut other = DecodeBackend::explicit(method);
+                other.set_node(node);
                 result.push(other);
             }
         }
@@ -528,7 +469,7 @@ pub(super) async fn request(
     Ok((device, queue, None))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(super) fn enumerate_adapters_sync(options: SelectionOptions) -> Vec<wgpu::Adapter> {
     let backends = options.backends();
     // Never enable validation/debug layers on a temporary enumeration instance:
@@ -565,20 +506,299 @@ mod tests {
     use super::*;
 
     #[test]
-    fn groups_candidates_by_device_with_unknown_fallback() {
-        let mut d3d12_zero =
-            DecodeBackend::explicit(DecodeMethod::ZeroCopy(HardwareBackend::D3d12));
-        d3d12_zero.device_name = Some("NVIDIA GeForce RTX 5060".to_owned());
-        let candidates = vec![
-            d3d12_zero,
-            DecodeBackend::explicit(DecodeMethod::Readback(HardwareBackend::D3d12)),
-            DecodeBackend::explicit(DecodeMethod::Readback(HardwareBackend::Cuda)),
-            DecodeBackend::explicit(DecodeMethod::Software),
-        ];
+    fn excluded_imports_are_never_queried() {
+        let backends = [HardwareBackend::Vulkan, HardwareBackend::Cuda];
+        let readback = SelectionOptions {
+            zero_copy: false,
+            backend: Some(HardwareBackend::Cuda),
+            ..Default::default()
+        };
+        let paths = methods(backends.into_iter(), true, readback, |_| {
+            panic!("unexpected import query")
+        });
         assert_eq!(
-            format_grouped_candidates(&candidates),
-            "NVIDIA GeForce RTX 5060: [ZeroCopy(D3d12)]; unknown: [Readback(D3d12), Readback(Cuda)]; CPU: [Software]"
+            paths,
+            [
+                DecodeMethod::Readback(HardwareBackend::Cuda),
+                DecodeMethod::Software
+            ]
         );
+
+        let vulkan = SelectionOptions {
+            backend: Some(HardwareBackend::Vulkan),
+            readback: false,
+            software: false,
+            ..Default::default()
+        };
+        let paths = methods(backends.into_iter(), true, vulkan, |backend| {
+            assert_eq!(backend, HardwareBackend::Vulkan);
+            true
+        });
+        assert_eq!(paths, [DecodeMethod::ZeroCopy(HardwareBackend::Vulkan)]);
+    }
+
+    #[test]
+    #[ignore = "requires generated fixtures, loopback TCP and a wgpu adapter"]
+    fn background_network_playback() {
+        use crate::{PlaybackCommand as Cmd, PlaybackWorker, WorkerStage};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        use video_player_core::backend::PlaybackBackend;
+        let selection = SelectionOptions {
+            zero_copy: false,
+            readback: false,
+            ..Default::default()
+        };
+        let adapter = enumerate_adapters_sync(selection).remove(0);
+        let (device, queue) =
+            pollster::block_on(selection.request_render_device(&adapter, &Default::default()))
+                .unwrap();
+        let options = PlayerOptions {
+            audio: false,
+            ..Default::default()
+        };
+        let fixtures = std::path::PathBuf::from(std::env::var_os("VIDEO_PLAYER_FIXTURES").unwrap());
+        let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut request =
+            crate::PlayerRequest::new(format!("http://{}/slow", slow.local_addr().unwrap()))
+                .options(options)
+                .selection(selection);
+        let parent = video_player_core::CancellationToken::default();
+        request.media.cancellation = Some(parent.clone());
+        let mut session = crate::Session::open(&request, &device, &queue, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        slow.set_nonblocking(true).unwrap();
+        let (mut stalled, _) = loop {
+            if let Ok(connection) = slow.accept() {
+                break connection;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(session.update().unwrap().is_none());
+        assert_eq!(session.stage(), Some(WorkerStage::Probing));
+        drop(session);
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut received = Vec::new();
+        std::io::Read::read_to_end(&mut stalled, &mut received).unwrap();
+        assert!(!parent.is_cancelled());
+        request.source = fixtures.join("switch.mkv");
+        let mut session = crate::Session::open(&request, &device, &queue, true).unwrap();
+        session.set_speed(1.5).unwrap();
+        session.set_volume(0.3).unwrap();
+        session.seek(Duration::from_millis(250)).unwrap();
+        session.select_track(Track::Video(4)).unwrap();
+        loop {
+            if let Some(frame) = session.update().unwrap() {
+                assert_eq!(frame.texture.width(), 80);
+                assert_eq!(session.speed(), 1.5);
+                assert_eq!(session.volume(), 0.3);
+                assert_eq!(session.position(), Duration::from_millis(250));
+                assert!(!session.is_playing());
+                assert_eq!(session.track_result().unwrap().0, Track::Video(4));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(session);
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        request.source = format!("http://{}/vod.mkv", server.local_addr().unwrap()).into();
+        let bytes = std::fs::read(fixtures.join("vod.mkv")).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let mut requests = 0;
+            while matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                let Ok((mut socket, _)) = server.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut start = 0;
+                for line in BufReader::new(&socket).lines().map_while(Result::ok) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Range: bytes=") {
+                        start = value.split('-').next().unwrap().parse::<usize>().unwrap();
+                    }
+                }
+                requests += 1;
+                if requests == 2 {
+                    let _=socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let end = if requests == 1 {
+                    bytes.len() / 2
+                } else {
+                    bytes.len()
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len() - 1,
+                    bytes.len(),
+                    bytes.len() - start
+                );
+                let _ = socket.write_all(&bytes[start..end]);
+            }
+        });
+        let worker = PlaybackWorker::start(request, &device, &queue).unwrap();
+        for command in [Cmd::Volume(0.4), Cmd::Speed(2.), Cmd::Play] {
+            worker.send(command).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut prior = Duration::ZERO;
+        let mut reconnecting = false;
+        loop {
+            let out = worker.poll();
+            assert!(out.error.is_none(), "{:?}", out.error);
+            if out.stage == WorkerStage::Reconnecting {
+                reconnecting = true;
+            }
+            if let Some(info) = out.playback {
+                assert_ne!(
+                    info.status,
+                    crate::PlaybackStatus::Finished,
+                    "missed disconnect at {info:?}"
+                );
+                if out.reconnects == 0 {
+                    prior = info.position;
+                } else if out.stage == WorkerStage::Ready && out.frame.is_some() {
+                    assert!(reconnecting && prior > Duration::from_millis(500));
+                    assert!(info.position >= prior);
+                    assert_eq!((info.speed, info.volume, out.playing), (2., 0.4, true));
+                    assert_eq!(out.reconnects, 2);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{:?} {:?}",
+                out.stage,
+                out.playback
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(worker);
+        drop(stop);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires generated multi-track video and a wgpu adapter"]
+    fn switching_tracks_preserves_playback() {
+        let path = std::path::PathBuf::from(std::env::var_os("VIDEO_PLAYER_FIXTURES").unwrap())
+            .join("switch.mkv");
+        let selection = SelectionOptions {
+            zero_copy: false,
+            readback: false,
+            ..Default::default()
+        };
+        let adapters = enumerate_adapters_sync(selection);
+        let adapter = &adapters[0];
+        let (device, queue) =
+            pollster::block_on(selection.request_render_device(adapter, &Default::default()))
+                .unwrap();
+        let audio = std::env::var_os("VIDEO_PLAYER_TEST_AUDIO").is_some();
+        let options = PlayerOptions {
+            audio,
+            volume: 0.25,
+            ..Default::default()
+        };
+        let mut player = Player::open_software(&path, &device, &queue, options).unwrap();
+        let at = Duration::from_millis(250);
+        player.set_speed(1.5).unwrap();
+        player.set_repeat(Repeat::All).unwrap();
+        player.seek(at).unwrap();
+        let first = player.update().unwrap().unwrap();
+        assert_eq!(first.texture.width(), 64);
+        assert!(player.select_track(Track::Video(2)).is_err());
+        assert!(!player.is_seeking());
+        assert_eq!(player.active_tracks().video, Some(0));
+        if audio {
+            let outputs = crate::audio_output_devices().unwrap();
+            let name =
+                std::env::var("VIDEO_PLAYER_TEST_OUTPUT").unwrap_or_else(|_| outputs[0].clone());
+            assert!(outputs.contains(&name));
+            player.set_audio_device(Some(&name)).unwrap();
+            player.update().unwrap();
+            assert_eq!(player.audio_device(), Some(name.as_str()));
+            assert!(
+                player
+                    .set_audio_device(Some("missing-test-output"))
+                    .is_err()
+            );
+            assert_eq!(player.audio_device(), Some(name.as_str()));
+            assert_eq!(player.position(), at);
+            assert!(!player.is_playing());
+            player.set_audio_device(None).unwrap();
+            player.update().unwrap();
+            assert!(player.audio_device().is_none());
+            player.select_track(Track::Audio(2)).unwrap();
+            assert_eq!(player.active_tracks().audio, Some(2));
+            player.update().unwrap();
+        }
+        player.select_track(Track::Video(4)).unwrap();
+        let changed = player.update().unwrap().unwrap();
+        assert_eq!(changed.texture.width(), 80);
+        assert_eq!(first.texture.width(), 64);
+        assert!(changed.position <= at && changed.position + changed.duration > at);
+        assert_eq!(player.video_info().dimensions, Some((80, 60)));
+        player.select_track(Track::Subtitle(3)).unwrap();
+        player.update().unwrap();
+        assert_eq!(player.subtitle_text().as_deref(), Some("hello"));
+        player.select_track(Track::SubtitlesOff).unwrap();
+        assert!(!player.is_seeking() && player.subtitle_text().is_none());
+        assert!(!player.is_playing());
+        assert_eq!(player.position(), at);
+        assert_eq!(player.volume(), 0.25);
+        assert_eq!(player.speed(), 1.5);
+        assert_eq!(player.repeat(), Repeat::All);
+        player.play();
+        player.select_track(Track::Video(0)).unwrap();
+        assert!(player.is_playing());
+        assert_eq!(player.update().unwrap().unwrap().texture.width(), 64);
+
+        let request = crate::PlayerRequest::new(path)
+            .options(options)
+            .selection(selection);
+        let worker = crate::PlaybackWorker::start(request, &device, &queue).unwrap();
+        if audio {
+            worker
+                .send(crate::PlaybackCommand::AudioDevice(Some(
+                    "missing-test-output".into(),
+                )))
+                .unwrap();
+        }
+        let mut rejected = false;
+        worker
+            .send(crate::PlaybackCommand::SelectTrack(Track::Video(4)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = worker.poll();
+            assert!(out.error.is_none(), "{:?}", out.error);
+            rejected |= out.audio_device_error.is_some();
+            if out.tracks.is_some_and(|t| t.video == Some(4)) {
+                assert_eq!(rejected, audio);
+                assert_eq!(out.video.unwrap().dimensions, Some((80, 60)));
+                assert_eq!(out.frame.unwrap().texture.width(), 80);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -618,7 +838,100 @@ mod tests {
             .unwrap();
         fixed.defer_live_switches();
         fixed.play();
-        assert!(fixed.update().unwrap().is_some());
+        let frame = fixed.update().unwrap().unwrap();
+        let png = frame.screenshot_png(fixed.device(), fixed.queue()).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let (w, h) = frame.display_size();
+        assert_eq!(&png[16..20], &(w.round() as u32).to_be_bytes());
+        assert_eq!(&png[20..24], &(h.round() as u32).to_be_bytes());
+        if std::env::var_os("VIDEO_PLAYER_FIXTURES").is_some() {
+            use crate::{PlaybackCommand, PlaybackWorker, PlayerRequest, WorkerStage};
+            let request = PlayerRequest::new(&path)
+                .options(options)
+                .selection(SelectionOptions {
+                    zero_copy: false,
+                    readback: false,
+                    ..Default::default()
+                });
+            let worker =
+                PlaybackWorker::start(request.clone(), player.device(), player.queue()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let wait_for = |predicate: fn(&crate::WorkerUpdate) -> bool| loop {
+                let update = worker.poll();
+                assert!(update.error.is_none(), "{:?}", update.error);
+                if predicate(&update) {
+                    break update;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "worker timed out at {:?}",
+                    update.stage
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let first = wait_for(|u| u.frame.is_some());
+            assert_eq!(first.stage, WorkerStage::Ready);
+            assert_eq!(first.playback.unwrap().status, PlaybackStatus::Paused);
+            assert!(worker.poll().frame.is_none());
+            worker.send(PlaybackCommand::Play).unwrap();
+            wait_for(|u| u.frame.is_some());
+            worker.cancel();
+            wait_for(|u| u.stage == WorkerStage::Stopped);
+
+            let saved =
+                crate::PlaylistSnapshot::capture(1, &[Duration::ZERO, Duration::from_millis(400)]);
+            let mut restored = crate::Playlist::from_snapshot(
+                vec![request.clone(), request.clone()],
+                &saved,
+                player.device(),
+                player.queue(),
+            )
+            .unwrap();
+            loop {
+                let out = restored.poll().unwrap();
+                assert!(out.error.is_none());
+                assert_eq!(restored.snapshot(), saved);
+                if out.frame.is_some() {
+                    assert!(!out.playing);
+                    assert_eq!(out.playback.unwrap().position, Duration::from_millis(400));
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(restored);
+            let mut playlist = crate::Playlist::new(
+                vec![request.clone(), request],
+                player.device(),
+                player.queue(),
+            )
+            .unwrap();
+            playlist.send(PlaybackCommand::Play).unwrap();
+            while playlist.current() == 0 {
+                let state = playlist.poll().unwrap();
+                assert!(state.error.is_none(), "{:?}", state.error);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(playlist.current(), 1);
+            assert_eq!(playlist.positions()[0], Duration::ZERO);
+            assert!(!playlist.play_next().unwrap());
+            drop(playlist);
+            fixed.step_forward().unwrap();
+            let next = fixed.update().unwrap().unwrap();
+            assert!(next.position > frame.position);
+            assert!(!fixed.is_playing());
+            assert!(
+                fixed
+                    .set_repeat(Repeat::Segment(next.position, frame.position))
+                    .is_err()
+            );
+            fixed
+                .set_repeat(Repeat::Segment(frame.position, next.position))
+                .unwrap();
+            fixed.play();
+            assert_eq!(fixed.update().unwrap().unwrap().position, frame.position);
+        }
         assert!(!fixed.is_auto_decode());
         assert!(fixed.live_switch().is_none());
         drop(fixed);

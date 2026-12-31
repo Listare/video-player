@@ -38,7 +38,7 @@
 //!
 //! # Choose a Cargo feature
 //!
-//! No features are enabled by default. Each UI feature enables the underlying
+//! The default audio feature enables output when a backend is selected. Each UI feature enables the underlying
 //! player and decoder modules it needs.
 //!
 //! | Use case | Feature | Entry point |

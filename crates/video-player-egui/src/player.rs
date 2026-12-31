@@ -1,8 +1,11 @@
 use std::{path::PathBuf, time::Duration};
+#[path = "../../../shared/gui/tools.rs"]
+mod tools;
+pub use tools::MediaAction;
 
 use video_player_wgpu_30::{
-    Error, HookError, InputOptions, MediaInput, PlaybackInfo, Player, PlayerOptions, PlayerRequest,
-    SourceProvider, SourceResolveReason, SourceState, VideoStreamInfo,
+    Error, HookError, InputOptions, PlaybackInfo, Player, PlayerOptions, PlayerRequest, Session,
+    SourceProvider, SourceResolveReason, SourceState, VideoStreamInfo, WorkerStage,
 };
 
 use unic_langid::LanguageIdentifier;
@@ -10,8 +13,9 @@ use unic_langid::LanguageIdentifier;
 use crate::{icons::IconCache, widget::VideoWidget};
 use video_player_ui::{
     self as config, ControlPosition, Controls, Icon, InitialState, KeyCode, Localizer,
-    OverlayColors, Palette, PlaybackEvent, PlaybackState, PlaybackStatusKind, PlayerAction,
-    PlayerTheme, ShortcutAction, Speed, VolumeStyle, control::PlaybackController, format_time,
+    OverlayColors, Palette, PlaybackBackend, PlaybackEvent, PlaybackState, PlaybackStatusKind,
+    PlayerAction, PlayerTheme, ShortcutAction, Speed, VolumeStyle, control::PlaybackController,
+    format_time,
 };
 
 type ExtraControls = Box<dyn FnMut(&mut egui::Ui, &mut Player)>;
@@ -82,6 +86,7 @@ struct SourceConfig {
 /// opened [`Player`]), the initial playback state, the optional control bar,
 /// palette before calling [`build`](Self::build).
 pub struct VideoPlayerBuilder {
+    background: bool,
     player: Option<Player>,
     source: Option<PathBuf>,
     media: InputOptions,
@@ -107,6 +112,7 @@ pub struct VideoPlayerBuilder {
 impl Default for VideoPlayerBuilder {
     fn default() -> Self {
         Self {
+            background: false,
             player: None,
             source: None,
             media: InputOptions::default(),
@@ -132,6 +138,13 @@ impl Default for VideoPlayerBuilder {
 }
 
 impl VideoPlayerBuilder {
+    /// Open and decode sources on a worker bound to the renderer device.
+    /// Direct player access and callbacks taking a native player require synchronous mode.
+    pub fn background(mut self, enabled: bool) -> Self {
+        self.background = enabled;
+        self
+    }
+
     /// Use an already opened player.
     pub fn player(mut self, player: Player) -> Self {
         self.player = Some(player);
@@ -283,7 +296,17 @@ impl VideoPlayerBuilder {
     /// Validate the initial settings and create the player component.
     pub fn build(self) -> Result<VideoPlayer, Error> {
         self.initial.validate().map_err(Error::Configuration)?;
+        if self.background
+            && (self.player.is_some()
+                || self.extra_controls.is_some()
+                || self.extra_controls_with_state.is_some())
+        {
+            return Err(Error::Configuration(
+                "native players and direct player callbacks require synchronous mode",
+            ));
+        }
         let Self {
+            background,
             player,
             source,
             media,
@@ -312,7 +335,7 @@ impl VideoPlayerBuilder {
         });
         let mut source_config = None;
         let mut player = match (player, source) {
-            (Some(player), _) => Some(player),
+            (Some(player), _) => Some(Session::local(player)),
             (None, Some(source)) => {
                 let (device, queue) = device.ok_or(Error::Configuration(
                     "opening a source requires a wgpu device and queue",
@@ -325,7 +348,7 @@ impl VideoPlayerBuilder {
                     device,
                     queue,
                 };
-                let player = open_source(&config)?;
+                let player = open_source(&config, background)?;
                 source_config = Some(config);
                 Some(player)
             }
@@ -359,6 +382,8 @@ impl VideoPlayerBuilder {
             controller.apply_initial(player, &initial)?;
         }
         Ok(VideoPlayer {
+            tools: Default::default(),
+            background,
             player,
             widget: VideoWidget::default(),
             controller,
@@ -389,7 +414,9 @@ impl VideoPlayerBuilder {
 /// A complete egui video player: it owns the [`Player`], pumps decoding,
 /// schedules repaints, presents frames and renders the optional control bar.
 pub struct VideoPlayer {
-    player: Option<Player>,
+    tools: tools::Tools,
+    background: bool,
+    player: Option<Session>,
     widget: VideoWidget,
     controller: PlaybackController,
     controls: Controls,
@@ -425,17 +452,81 @@ impl VideoPlayer {
         Self::builder().player(player).build()
     }
 
-    /// Borrow the underlying player if the source is open.
+    /// Change one audio, video or subtitle track without reopening the source.
+    /// A rejected selection leaves the current player in place.
+    pub fn select_track(&mut self, track: crate::Track) -> Result<(), Error> {
+        let player = self
+            .player
+            .as_mut()
+            .ok_or(Error::Configuration("no player is open"))?;
+        let result = player.select_track(track);
+        if player.stage().is_none() {
+            self.controller.record_track_change(track, &result);
+        }
+        result
+    }
+
+    /// Switch audio outputs. Background mode queues this operation.
+    pub fn set_audio_device(&mut self, name: Option<&str>) -> Result<(), Error> {
+        self.parts()?.1.set_audio_device(name)
+    }
+
+    /// Current output name, absent for default routing or disabled audio.
+    pub fn audio_device(&self) -> Option<&str> {
+        self.player.as_ref().and_then(Session::audio_device)
+    }
+
+    /// Consume a background device change failure without interrupting playback.
+    pub fn take_audio_device_error(&mut self) -> Option<Error> {
+        self.player
+            .as_mut()
+            .and_then(Session::take_audio_device_error)
+    }
+
+    /// Current metadata after the first worker snapshot or synchronous open.
+    pub fn video_info(&self) -> Option<&VideoStreamInfo> {
+        self.player
+            .as_ref()
+            .filter(|p| p.stage() != Some(WorkerStage::Probing))
+            .map(Session::video_info)
+    }
+
+    /// Stream choices after initial preparation.
+    pub fn active_tracks(&self) -> Option<crate::ActiveTracks> {
+        self.player
+            .as_ref()
+            .filter(|p| {
+                !matches!(
+                    p.stage(),
+                    Some(WorkerStage::Probing | WorkerStage::Preparing)
+                )
+            })
+            .map(Session::active_tracks)
+    }
+
+    /// Current stage of background playback, absent in synchronous mode.
+    pub fn worker_stage(&self) -> Option<WorkerStage> {
+        self.player.as_ref().and_then(Session::stage)
+    }
+
+    /// Interrupt background opening or playback. Use retry to start again.
+    pub fn cancel_background(&mut self) {
+        if let Some(player) = &self.player {
+            player.cancel();
+        }
+    }
+
+    /// Borrow the underlying player in synchronous mode.
     pub fn player(&self) -> Option<&Player> {
-        self.player.as_ref()
+        self.player.as_ref().and_then(Session::player)
     }
 
     /// Access the underlying player for application-specific controls.
     pub fn player_mut(&mut self) -> Option<&mut Player> {
-        self.player.as_mut()
+        self.player.as_mut().and_then(Session::player_mut)
     }
 
-    fn parts(&mut self) -> Result<(&mut PlaybackController, &mut Player), Error> {
+    fn parts(&mut self) -> Result<(&mut PlaybackController, &mut Session), Error> {
         let Self {
             controller, player, ..
         } = self;
@@ -457,7 +548,7 @@ impl VideoPlayer {
 
     /// Read playback and buffering statistics once the source is open.
     pub fn info(&self) -> Option<PlaybackInfo> {
-        self.player.as_ref().map(Player::playback_info)
+        self.player.as_ref().map(Session::playback_info)
     }
 
     /// A UI-independent snapshot for custom control UIs.
@@ -498,7 +589,7 @@ impl VideoPlayer {
         new: &mut egui_wgpu::Renderer,
     ) {
         self.icons.clear();
-        let device = self.player.as_ref().map(Player::device);
+        let device = self.player.as_ref().map(Session::device);
         self.widget.move_to_renderer(device, old, new);
     }
 
@@ -514,12 +605,12 @@ impl VideoPlayer {
 
     /// Whether an open player has a running playback clock.
     pub fn is_playing(&self) -> bool {
-        self.player.as_ref().is_some_and(Player::is_playing)
+        self.player.as_ref().is_some_and(Session::is_playing)
     }
 
     /// Whether the open player has reached the end and drained its buffers.
     pub fn is_finished(&self) -> bool {
-        self.player.as_ref().is_some_and(Player::is_finished)
+        self.player.as_ref().is_some_and(Session::is_finished)
     }
 
     /// Read the UI playback state, or None before a player is available.
@@ -585,7 +676,7 @@ impl VideoPlayer {
         controller.toggle_mute(player)
     }
 
-    /// Set the playback multiplier from 0.25 through 4.0. Audio pitch follows the rate.
+    /// Set the playback multiplier from 0.25 through 4.0. Pitch is preserved.
     pub fn set_speed(&mut self, speed: f32) -> Result<(), Error> {
         let (controller, player) = self.parts()?;
         controller.set_speed(player, speed)
@@ -598,14 +689,8 @@ impl VideoPlayer {
     }
 
     fn flush_events(&mut self) {
-        let events = self.controller.take_events();
         if let Some(callback) = self.on_event.as_mut() {
-            for event in &events {
-                callback(event);
-            }
-        }
-        for event in events {
-            self.controller.push_event(event);
+            self.controller.dispatch_events(callback);
         }
     }
 
@@ -730,11 +815,7 @@ impl VideoPlayer {
             .ok_or(Error::Configuration(
                 "a source provider requires a wgpu device and queue",
             ))?;
-        let input = MediaInput::open_with_options(&request.source, &request.media)?;
-        let mut player =
-            request
-                .selection
-                .select_on_device(input, &device, &queue, request.options)?;
+        let mut player = Session::open(&request, &device, &queue, self.background)?;
         let mut controller = PlaybackController::new();
         controller.apply_initial(&mut player, &self.initial)?;
         self.player = Some(player);
@@ -749,7 +830,7 @@ impl VideoPlayer {
         let Some(source) = self.source.clone() else {
             return Err(Error::Configuration("no media source is configured"));
         };
-        let mut player = open_source(&source)?;
+        let mut player = open_source(&source, self.background)?;
         let mut controller = PlaybackController::new();
         controller.apply_initial(&mut player, &self.initial)?;
         self.player = Some(player);
@@ -782,6 +863,16 @@ impl VideoPlayer {
         self.retry_static()
     }
 
+    /// Same as [Self::set_source], with the same name as the iced component.
+    pub fn set_source_on_device(
+        &mut self,
+        request: PlayerRequest,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<(), Error> {
+        self.set_source(request, device, queue)
+    }
+
     /// Replace the media source. The device and queue must match the
     /// egui-wgpu renderer. Pending provider work is cancelled.
     pub fn set_source(
@@ -793,6 +884,7 @@ impl VideoPlayer {
         if let Some(provider) = self.source_provider.as_mut() {
             provider.cancel();
         }
+        self.tools.reset_source();
         self.source_provider = None;
         self.provider_pending = false;
         let source = SourceConfig {
@@ -800,7 +892,7 @@ impl VideoPlayer {
             device: device.clone(),
             queue: queue.clone(),
         };
-        let mut player = open_source(&source)?;
+        let mut player = open_source(&source, self.background)?;
         let mut controller = PlaybackController::new();
         controller.apply_initial(&mut player, &self.initial)?;
         self.source = Some(source);
@@ -814,6 +906,7 @@ impl VideoPlayer {
     /// Pump the decoder and upload a newly delivered frame. Returns whether
     /// more ticks are needed.
     pub fn update(&mut self, renderer: &mut egui_wgpu::Renderer) -> Result<bool, Error> {
+        self.tools.poll();
         if self.controller.error().is_some() {
             return Ok(false);
         }
@@ -846,6 +939,11 @@ impl VideoPlayer {
                 return Err(error);
             }
         }
+        self.widget
+            .set_overlay(player.subtitle_frame(), &device, renderer);
+        if let Some((track, result)) = player.track_result() {
+            self.controller.record_track_change(track, &result);
+        }
         if player.is_finished() {
             player.pause();
         }
@@ -853,6 +951,7 @@ impl VideoPlayer {
         let finished = player.is_finished();
         let delivered = player.playback_info().delivered_video_frames;
         self.controller.sync_events(status, finished, delivered);
+        self.advance_playlist()?;
         self.flush_events();
         Ok(self.needs_tick())
     }
@@ -863,7 +962,8 @@ impl VideoPlayer {
             return false;
         }
         let waiting_provider = self.player.is_none() && self.source_provider.is_some();
-        self.provider_pending
+        self.tools.export.is_some()
+            || self.provider_pending
             || waiting_provider
             || self
                 .player
@@ -903,6 +1003,20 @@ impl VideoPlayer {
             self.handle_shortcuts(ui);
         }
         self.widget.paint(ui, rect);
+        if let Some(text) = self.player.as_ref().and_then(Session::subtitle_text) {
+            let painter = ui.painter().with_clip_rect(rect);
+            let size = (rect.height() * 0.045).clamp(14., 36.);
+            let galley = painter.layout(
+                text,
+                egui::FontId::proportional(size),
+                egui::Color32::WHITE,
+                rect.width() * 0.9,
+            );
+            let anchor = rect.center_bottom() - egui::vec2(0., rect.height() * 0.15);
+            let area = egui::Align2::CENTER_BOTTOM.anchor_size(anchor, galley.size());
+            painter.rect_filled(area.expand(4.), 3., egui::Color32::from_black_alpha(175));
+            painter.galley(area.min, galley, egui::Color32::WHITE);
+        }
 
         let mut bar_rect = None;
         if let Some(error) = self.controller.error().cloned() {
@@ -962,9 +1076,14 @@ impl VideoPlayer {
                 if state.status == PlaybackStatusKind::Buffering {
                     child.add(egui::Spinner::new().size(22.0).color(color32(overlay.text)));
                     child.label(
-                        egui::RichText::new(localizer.text("buffering"))
-                            .size(13.0)
-                            .color(color32(overlay.text)),
+                        egui::RichText::new(localizer.text(match self.worker_stage() {
+                            Some(WorkerStage::Probing) => "opening",
+                            Some(WorkerStage::Preparing) => "preparing",
+                            Some(WorkerStage::Reconnecting) => "reconnecting",
+                            _ => "buffering",
+                        }))
+                        .size(13.0)
+                        .color(color32(overlay.text)),
                     );
                 } else {
                     child.label(
@@ -991,9 +1110,14 @@ impl VideoPlayer {
                 child.add_space((rect.height() * 0.5 - 34.0).max(0.0));
                 child.add(egui::Spinner::new().size(22.0).color(color32(overlay.text)));
                 child.label(
-                    egui::RichText::new(localizer.text("buffering"))
-                        .size(13.0)
-                        .color(color32(overlay.text)),
+                    egui::RichText::new(localizer.text(match self.worker_stage() {
+                        Some(WorkerStage::Probing) => "opening",
+                        Some(WorkerStage::Preparing) => "preparing",
+                        Some(WorkerStage::Reconnecting) => "reconnecting",
+                        _ => "buffering",
+                    }))
+                    .size(13.0)
+                    .color(color32(overlay.text)),
                 );
             }
 
@@ -1055,7 +1179,7 @@ impl VideoPlayer {
         }
 
         if self.needs_tick() {
-            let delay = if self.player.as_ref().is_some_and(Player::is_seeking) {
+            let delay = if self.player.as_ref().is_some_and(Session::is_seeking) {
                 Duration::from_millis(4)
             } else {
                 Duration::from_millis(8)
@@ -1077,14 +1201,19 @@ impl VideoPlayer {
     ) -> Option<egui::Rect> {
         let controls = self.controls.clone();
         let scale = controls.scale;
-        let duration = self.player.as_ref().and_then(Player::duration);
+        let duration = self.player.as_ref().and_then(Session::duration);
         let show_seek = controls.seek && duration.is_some_and(|d| !d.is_zero());
         let compact = rect.width() < controls.compact_width;
         let time_in_bottom = controls.time && !show_seek;
-        let has_bottom = controls.play_pause
+        let has_bottom = controls.tools
+            || controls.play_pause
             || (controls.restart && !compact)
             || controls.volume
             || controls.speed
+            || (controls.tracks
+                && self.player.as_ref().is_some_and(|p| {
+                    config::tracks::available(&p.video_info().tracks, p.active_tracks())
+                }))
             || (controls.status && !compact)
             || controls.fullscreen
             || controls.picture_in_picture
@@ -1239,8 +1368,8 @@ impl VideoPlayer {
         let localizer = self.localizer.clone();
         let scale = controls.scale;
         let state_snapshot = self.state();
-        let finished = self.player.as_ref().is_some_and(Player::is_finished);
-        let playing = self.player.as_ref().is_some_and(Player::is_playing) && !finished;
+        let finished = self.player.as_ref().is_some_and(Session::is_finished);
+        let playing = self.player.as_ref().is_some_and(Session::is_playing) && !finished;
         ui.horizontal(|ui| {
             if controls.play_pause {
                 let (icon, label) = if playing {
@@ -1353,14 +1482,15 @@ impl VideoPlayer {
                         .color(color32(overlay.text)),
                 );
             }
-            if let (Some(extra), Some(player)) =
-                (self.extra_controls.as_mut(), self.player.as_mut())
-            {
+            if let (Some(extra), Some(player)) = (
+                self.extra_controls.as_mut(),
+                self.player.as_mut().and_then(Session::player_mut),
+            ) {
                 extra(ui, player);
             }
             if let (Some(extra), Some(player), Some(state)) = (
                 self.extra_controls_with_state.as_mut(),
-                self.player.as_mut(),
+                self.player.as_mut().and_then(Session::player_mut),
                 state_snapshot,
             ) {
                 extra(ui, state, player);
@@ -1405,8 +1535,65 @@ impl VideoPlayer {
                 {
                     self.show_stats = !self.show_stats;
                 }
+                if controls.tools {
+                    egui::ComboBox::from_id_salt(ui.scope_id().with("media-tools"))
+                        .selected_text(localizer.text("more"))
+                        .width(62. * scale)
+                        .show_ui(ui, |ui| {
+                            if !self.tools.message.is_empty() {
+                                ui.label(&self.tools.message);
+                            }
+                            for (action, label) in self.tool_entries() {
+                                if ui.selectable_label(false, label).clicked() {
+                                    self.run_tool(action);
+                                    if self.tools.message.is_empty() {
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
+                }
+                if controls.tracks
+                    && let Some(player) = &self.player
+                    && config::tracks::available(
+                        &player.video_info().tracks,
+                        player.active_tracks(),
+                    )
+                {
+                    let title = if self.controller.track_error().is_some() {
+                        format!("⚠ {}", localizer.text("tracks"))
+                    } else {
+                        localizer.text("tracks")
+                    };
+                    egui::ComboBox::from_id_salt(ui.scope_id().with("video-tracks"))
+                        .selected_text(title)
+                        .width(68.0 * scale)
+                        .show_ui(ui, |ui| {
+                            if let Some(error) = self.controller.track_error() {
+                                ui.colored_label(
+                                    egui::Color32::LIGHT_RED,
+                                    format!("{} · {error}", localizer.text("track_error")),
+                                );
+                            }
+                            let Some(player) = &self.player else { return };
+                            let entries = config::tracks::menu(
+                                &player.video_info().tracks,
+                                player.active_tracks(),
+                                &localizer,
+                            );
+                            for entry in entries {
+                                if ui
+                                    .selectable_label(entry.active, entry.to_string())
+                                    .clicked()
+                                {
+                                    let _ = self.select_track(entry.track);
+                                    ui.close();
+                                }
+                            }
+                        });
+                }
                 if controls.speed {
-                    let speed = self.player.as_ref().map_or(1.0, Player::speed);
+                    let speed = self.player.as_ref().map_or(1.0, Session::speed);
                     egui::ComboBox::from_id_salt(ui.scope_id().with("video-player-speed"))
                         .selected_text(Speed(speed).to_string())
                         .width(68.0 * scale)
@@ -1581,14 +1768,8 @@ impl VideoPlayer {
     }
 }
 
-fn open_source(config: &SourceConfig) -> Result<Player, Error> {
-    let input = MediaInput::open_with_options(&config.request.source, &config.request.media)?;
-    config.request.selection.select_on_device(
-        input,
-        &config.device,
-        &config.queue,
-        config.request.options,
-    )
+fn open_source(config: &SourceConfig, background: bool) -> Result<Session, Error> {
+    Session::open(&config.request, &config.device, &config.queue, background)
 }
 
 fn egui_key_code(key: egui::Key) -> Option<KeyCode> {

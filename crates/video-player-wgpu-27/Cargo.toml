@@ -10,14 +10,16 @@ name = "video_player_wgpu_27"
 path = "src/lib.rs"
 
 [features]
-default = []
+default = ["audio"]
+audio = ["video-player-core/audio"]
 tracing = ["video-player-core/tracing", "dep:tracing"]
 
 [dev-dependencies]
 pollster.workspace = true
 
 [dependencies]
-video-player-core = { path = "../video-player-core" }
+png = "0.18"
+video-player-core = { default-features = false, path = "../video-player-core" }
 thiserror = "2"
 wgpu = { version = "27.0.1", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
 ash = "0.38"

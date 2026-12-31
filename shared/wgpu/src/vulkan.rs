@@ -89,7 +89,7 @@ impl VulkanDevice {
             return Err(Error::Hardware("adapter has no NV12 texture support"));
         }
         descriptor.required_features |= nv12;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             descriptor.required_features |= crate::video::planar_features(adapter);
         }
@@ -645,15 +645,24 @@ pub(crate) struct PhysicalDeviceInfo {
     pub luid: Option<(u32, i32)>,
 }
 
-pub(crate) fn enumerate_physical_devices() -> Vec<PhysicalDeviceInfo> {
-    let Ok(entry) = (unsafe { ash::Entry::load() }) else {
-        return Vec::new();
-    };
-    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
-    let create_info = vk::InstanceCreateInfo::default().application_info(&app);
-    let Ok(instance) = (unsafe { entry.create_instance(&create_info, None) }) else {
-        return Vec::new();
-    };
+// Never load a Vulkan driver just to build the fallback list. Without an
+// existing instance, leave device selection to FFmpeg when Vulkan is tried.
+pub(crate) fn enumerate_physical_devices(
+    device: &wgpu::Device,
+    adapters: &[wgpu::Adapter],
+) -> Vec<PhysicalDeviceInfo> {
+    if let Some(hal) = unsafe { device.as_hal::<Api>() } {
+        return physical_devices(hal.shared_instance().raw_instance());
+    }
+    for adapter in adapters {
+        if let Some(hal) = unsafe { adapter.as_hal::<Api>() } {
+            return physical_devices(hal.shared_instance().raw_instance());
+        }
+    }
+    Vec::new()
+}
+
+fn physical_devices(instance: &ash::Instance) -> Vec<PhysicalDeviceInfo> {
     let mut devices = Vec::new();
     if let Ok(physicals) = unsafe { instance.enumerate_physical_devices() } {
         for (index, physical) in physicals.into_iter().enumerate() {
@@ -700,23 +709,5 @@ pub(crate) fn enumerate_physical_devices() -> Vec<PhysicalDeviceInfo> {
             });
         }
     }
-    unsafe { instance.destroy_instance(None) };
     devices
-}
-
-#[cfg(any(feature = "tracing", test))]
-pub(crate) fn adapter_name(device: &wgpu::Device) -> Option<String> {
-    let hal = unsafe { device.as_hal::<Api>() }?;
-    let props = unsafe {
-        hal.shared_instance()
-            .raw_instance()
-            .get_physical_device_properties(hal.raw_physical_device())
-    };
-    let name = props
-        .device_name_as_c_str()
-        .ok()?
-        .to_string_lossy()
-        .trim()
-        .to_owned();
-    (!name.is_empty()).then_some(name)
 }

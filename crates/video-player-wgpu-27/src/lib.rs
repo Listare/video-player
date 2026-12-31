@@ -18,12 +18,14 @@ mod vaapi;
 mod video;
 #[path = "../../../shared/wgpu/src/vulkan.rs"]
 mod vulkan;
+#[path = "../../../shared/wgpu/src/worker.rs"]
+mod worker;
 
 #[doc(no_inline)]
 pub use video_player_core::{
-    DecodeCapabilities, DecodeMethod, Error, FfmpegErrorKind, HardwareBackend, HookError,
-    HookErrorKind, HttpErrorKind, InputOptions, InputStats, PlaybackInfo, PlaybackStatus,
-    PlayerOptions, VideoFrameInfo, VideoStreamInfo,
+    ActiveTracks, DecodeCapabilities, DecodeMethod, Error, FfmpegErrorKind, HardwareBackend,
+    HookError, HookErrorKind, HttpErrorKind, InputOptions, InputStats, PlaybackInfo,
+    PlaybackStatus, PlayerOptions, Track, VideoFrameInfo, VideoStreamInfo, audio_output_devices,
 };
 
 // Keep the facade's inline documentation limited to this layer.

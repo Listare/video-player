@@ -2,6 +2,7 @@
 name = "video-player"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 
 [workspace]
 members = [
@@ -18,7 +19,11 @@ resolver = "3"
 pollster = "0.4"
 
 [features]
-default = []
+serde = ["video-player-core?/serde"]
+ass = ["video-player-core?/ass"]
+icc = ["video-player-core?/icc"]
+default = ["audio"]
+audio = ["video-player-core?/audio"]
 core = ["dep:video-player-core"]
 wgpu-27 = ["dep:video-player-wgpu-27", "core"]
 wgpu-30 = ["dep:video-player-wgpu-30", "core"]
@@ -38,12 +43,12 @@ tracing = [
 ]
 
 [dependencies]
-video-player-core = { path = "crates/video-player-core", optional = true }
-video-player-wgpu-27 = { path = "crates/video-player-wgpu-27", optional = true }
-video-player-wgpu-30 = { path = "crates/video-player-wgpu-30", optional = true }
-video-player-egui = { path = "crates/video-player-egui", optional = true }
-video-player-iced = { path = "crates/video-player-iced", optional = true }
-video-player-ui = { path = "crates/video-player-ui", optional = true }
+video-player-core = { default-features = false, path = "crates/video-player-core", optional = true }
+video-player-wgpu-27 = { default-features = false, path = "crates/video-player-wgpu-27", optional = true }
+video-player-wgpu-30 = { default-features = false, path = "crates/video-player-wgpu-30", optional = true }
+video-player-egui = { default-features = false, path = "crates/video-player-egui", optional = true }
+video-player-iced = { default-features = false, path = "crates/video-player-iced", optional = true }
+video-player-ui = { default-features = false, path = "crates/video-player-ui", optional = true }
 
 [dev-dependencies]
 pollster.workspace = true

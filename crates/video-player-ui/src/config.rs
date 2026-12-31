@@ -429,6 +429,10 @@ pub enum PlaybackEvent {
     Finished,
     /// Playback stopped with the supplied diagnostic.
     Failed(HookError),
+    /// A stream selection was accepted.
+    TrackChanged(video_player_core::Track),
+    /// The existing playback session rejected a stream change.
+    TrackChangeFailed(HookError),
     /// A retry was requested for the current input.
     RetryRequested,
     /// The provider started resolving a new source.
@@ -519,6 +523,10 @@ pub struct Controls {
     pub volume: bool,
     /// Show the playback rate selector.
     pub speed: bool,
+    /// Offer the track menu when alternatives are available.
+    pub tracks: bool,
+    /// Offer chapter, playlist, repeat, frame and file actions.
+    pub tools: bool,
     /// Show the playback status label.
     pub status: bool,
     /// Listen for keyboard actions defined by [Self::keymap].
@@ -555,6 +563,8 @@ impl Default for Controls {
             time: true,
             volume: true,
             speed: true,
+            tracks: true,
+            tools: true,
             status: false,
             shortcuts: true,
             auto_hide: false,
@@ -620,6 +630,18 @@ impl Controls {
     /// Set visibility of the playback rate selector.
     pub fn with_speed(mut self, visible: bool) -> Self {
         self.speed = visible;
+        self
+    }
+
+    /// Show or hide the audio, video and subtitle menu.
+    pub fn with_tracks(mut self, visible: bool) -> Self {
+        self.tracks = visible;
+        self
+    }
+
+    /// Set visibility of the playback tools menu.
+    pub fn with_tools(mut self, visible: bool) -> Self {
+        self.tools = visible;
         self
     }
 

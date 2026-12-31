@@ -17,6 +17,7 @@ pub use video_player_ui::{
 pub mod fonts;
 mod icons;
 mod player;
+pub use player::MediaAction;
 #[cfg(feature = "runner")]
 pub mod runner;
 mod surface;

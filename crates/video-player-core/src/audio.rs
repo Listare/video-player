@@ -6,7 +6,12 @@ use std::{
 
 use rodio::{OutputStreamBuilder, Sink, buffer::SamplesBuffer, mixer::Mixer};
 
-use crate::Error;
+use crate::{AudioLayout, Error};
+use rodio::cpal::{
+    self,
+    traits::{DeviceTrait, HostTrait},
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // CPAL's ALSA backend prefers 44.1 kHz whenever the device accepts it.
 // PipeWire's ALSA bridge accepts multiple rates even on a fixed-rate graph.
@@ -65,44 +70,117 @@ fn query_pipewire_rate() -> Option<u32> {
     }
 }
 
-fn open_output_stream() -> Result<rodio::OutputStream, rodio::StreamError> {
-    #[cfg(target_os = "linux")]
-    {
+/// List distinct CPAL output names on the default host. Enumeration may block.
+/// Pass a name to the player to select the first matching device.
+pub fn audio_output_devices() -> Result<Vec<String>, Error> {
+    let mut names: Vec<_> = cpal::default_host()
+        .output_devices()
+        .map_err(|e| Error::Audio(e.to_string()))?
+        .filter_map(|d| d.name().ok())
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn open_output_stream(
+    name: Option<&str>,
+    layout: AudioLayout,
+    lost: Arc<AtomicBool>,
+) -> Result<rodio::OutputStream, rodio::StreamError> {
+    let host = cpal::default_host();
+    let callback = move |_error: cpal::StreamError| {
+        lost.store(true, Ordering::Release);
+    };
+    let open = |device: cpal::Device| {
+        let preferred: &[u16] = match layout {
+            AudioLayout::Device => &[],
+            AudioLayout::Stereo => &[2],
+            AudioLayout::Surround51 => &[6, 2],
+            AudioLayout::Surround71 => &[8, 6, 2],
+        };
+        #[cfg(target_os = "linux")]
         let rate = query_pipewire_rate().unwrap_or(48_000);
-        match OutputStreamBuilder::from_default_device()
-            .and_then(|builder| builder.with_sample_rate(rate).open_stream())
+        #[cfg(not(target_os = "linux"))]
+        let rate = 48_000;
+        if !preferred.is_empty()
+            && let Ok(ranges) = device.supported_output_configs()
         {
-            Ok(stream) => return Ok(stream),
-            Err(_error) => {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(rate, error = %_error, "Preferred audio rate unavailable, trying device defaults");
+            let ranges: Vec<_> = ranges.collect();
+            for &channels in preferred {
+                for range in ranges.iter().filter(|r| r.channels() == channels) {
+                    let hz = cpal::SampleRate(rate)
+                        .clamp(range.min_sample_rate(), range.max_sample_rate());
+                    let config = range.with_sample_rate(hz);
+                    if let Ok(stream) = OutputStreamBuilder::from_device(device.clone())?
+                        .with_supported_config(&config)
+                        .with_error_callback(callback.clone())
+                        .open_stream()
+                    {
+                        return Ok(stream);
+                    }
+                }
             }
         }
+        let builder =
+            OutputStreamBuilder::from_device(device)?.with_error_callback(callback.clone());
+        #[cfg(target_os = "linux")]
+        let builder = builder.with_sample_rate(rate);
+        builder.open_stream_or_fallback()
+    };
+    if let Some(name) = name {
+        let device = host
+            .output_devices()
+            .ok()
+            .and_then(|mut devices| {
+                devices.find(|device| device.name().ok().as_deref() == Some(name))
+            })
+            .ok_or(rodio::StreamError::NoDevice)?;
+        return open(device);
     }
-    OutputStreamBuilder::open_default_stream()
+    let default = host
+        .default_output_device()
+        .ok_or(rodio::StreamError::NoDevice)
+        .and_then(open);
+    default.or_else(|original| {
+        host.output_devices()
+            .ok()
+            .and_then(|mut devices| devices.find_map(|d| open(d).ok()))
+            .ok_or(original)
+    })
 }
 
 // Keep the native stream on its owner thread. Decoder workers only share
 // the mixer and each uses a separate, independently paused sink.
 struct SharedOutput {
+    layout: AudioLayout,
+    name: Option<String>,
+    lost: Arc<AtomicBool>,
     mixer: Mixer,
+    channels: u16,
     sample_rate: u32,
     released: mpsc::Sender<()>,
 }
 
-static OUTPUT: Mutex<Weak<SharedOutput>> = Mutex::new(Weak::new());
+static OUTPUTS: Mutex<Vec<Weak<SharedOutput>>> = Mutex::new(Vec::new());
 
 impl SharedOutput {
-    fn acquire() -> Result<Arc<Self>, Error> {
-        let mut cache = OUTPUT.lock().unwrap();
-        if let Some(output) = cache.upgrade() {
+    fn acquire(name: Option<&str>, layout: AudioLayout) -> Result<Arc<Self>, Error> {
+        let mut cache = OUTPUTS.lock().unwrap();
+        if let Some(output) = cache.iter().filter_map(Weak::upgrade).find(|output| {
+            output.layout == layout
+                && output.name.as_deref() == name
+                && !output.lost.load(Ordering::Acquire)
+        }) {
             return Ok(output);
         }
+        let name = name.map(str::to_owned);
         let (tx, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("video-audio".into())
             .spawn(move || {
-                let mut stream = match open_output_stream() {
+                let lost = Arc::new(AtomicBool::new(false));
+                let mut stream = match open_output_stream(name.as_deref(), layout, lost.clone()) {
                     Ok(stream) => stream,
                     Err(error) => {
                         let _ = tx.send(Err(Error::Audio(error.to_string())));
@@ -112,8 +190,15 @@ impl SharedOutput {
                 stream.log_on_drop(false);
                 let (released, changes) = mpsc::channel();
                 let output = Arc::new(Self {
+                    layout,
+                    name,
+                    lost,
                     released,
                     mixer: stream.mixer().clone(),
+                    channels: match stream.config().channel_count() {
+                        n @ (6 | 8) => n,
+                        _ => 2,
+                    },
                     sample_rate: stream.config().sample_rate(),
                 });
                 #[cfg(feature = "tracing")]
@@ -128,16 +213,16 @@ impl SharedOutput {
                 // reconnects. Serialize shutdown with cache lookups.
                 while changes.recv().is_ok() {
                     while changes.recv_timeout(Duration::from_secs(5)).is_ok() {}
-                    let mut cache = OUTPUT.lock().unwrap();
+                    let mut cache = OUTPUTS.lock().unwrap();
                     if Arc::strong_count(&output) == 1 {
-                        *cache = Weak::new();
+                        cache.retain(|w| !w.ptr_eq(&Arc::downgrade(&output)));
                         break;
                     }
                 }
             })
             .map_err(|e| Error::Audio(e.to_string()))?;
         let output = rx.recv().map_err(|e| Error::Audio(e.to_string()))??;
-        *cache = Arc::downgrade(&output);
+        cache.push(Arc::downgrade(&output));
         Ok(output)
     }
 }
@@ -162,19 +247,46 @@ pub struct AudioSink {
 impl AudioOutput {
     /// Open the default audio output device and create a paused sink.
     pub fn open(volume: f32) -> Result<Self, Error> {
-        let output = SharedOutput::acquire()?;
+        Self::open_device(None, volume)
+    }
+
+    /// Name used when opening the device, or None for system routing.
+    pub fn name(&self) -> Option<&str> {
+        self.output.name.as_deref()
+    }
+
+    /// True after the stream callback reported an output failure.
+    pub fn lost(&self) -> bool {
+        self.output.lost.load(Ordering::Acquire)
+    }
+
+    /// Open a named output or follow the default routing policy.
+    pub fn open_device(name: Option<&str>, volume: f32) -> Result<Self, Error> {
+        Self::with_layout(name, volume, AudioLayout::Device)
+    }
+    /// Try supported hardware configurations in speaker preference order.
+    pub fn with_layout(
+        name: Option<&str>,
+        volume: f32,
+        layout: AudioLayout,
+    ) -> Result<Self, Error> {
+        let output = SharedOutput::acquire(name, layout)?;
         let sink = Sink::connect_new(&output.mixer);
         sink.set_volume(volume);
         sink.pause();
         Ok(Self { sink, output })
     }
 
-    /// Negotiated mixer rate, including fallback device configurations.
+    /// Negotiated mixer channels.
+    pub fn channels(&self) -> usize {
+        self.output.channels.into()
+    }
+    /// Negotiated sample rate.
     pub fn sample_rate(&self) -> u32 {
         self.output.sample_rate
     }
 
-    /// Convert a media timestamp to a stereo frame offset.
+    /// Convert a media timestamp to a frame offset.
     pub fn frame_offset(&self, position: Duration) -> u64 {
         let rate = u64::from(self.sample_rate());
         position
@@ -198,11 +310,6 @@ impl AudioOutput {
         self.sink.set_volume(volume);
     }
 
-    /// Set the playback rate and pitch multiplier.
-    pub fn set_speed(&self, speed: f32) {
-        self.sink.set_speed(speed);
-    }
-
     /// Number of queued rodio sources, including the active one.
     pub fn len(&self) -> usize {
         self.sink.len()
@@ -213,29 +320,31 @@ impl AudioOutput {
         self.sink.empty()
     }
 
-    /// Append `count` silent samples to the stereo output.
+    /// Append `count` silent samples to the output.
     pub fn append_silence(&self, count: usize) {
         self.sink.append(rodio::source::Zero::new_samples(
-            2,
+            self.output.channels,
             self.sample_rate(),
             count,
         ));
     }
 
-    /// Append interleaved stereo samples at the mixer rate.
+    /// Append interleaved samples at the mixer rate.
     pub fn append_samples(&self, samples: Vec<f32>) {
         if !samples.is_empty() {
-            self.sink
-                .append(SamplesBuffer::new(2, self.sample_rate(), samples));
+            self.sink.append(SamplesBuffer::new(
+                self.output.channels,
+                self.sample_rate(),
+                samples,
+            ));
         }
     }
 
     /// Prepare a paused replacement sink without touching the current one.
-    pub fn prepare_sink(&self, volume: f32, speed: f32) -> Result<AudioSink, Error> {
+    pub fn prepare_sink(&self, volume: f32) -> Result<AudioSink, Error> {
         let sink = Sink::connect_new(&self.output.mixer);
         sink.pause();
         sink.set_volume(volume);
-        sink.set_speed(speed);
         Ok(AudioSink { sink })
     }
 
@@ -267,6 +376,17 @@ update: id:0 key:'clock.force-rate' value:'0' type:''";
         );
         assert_eq!(pipewire_rate("key:'clock.rate' value:'0'"), None);
         assert_eq!(pipewire_rate(""), None);
+    }
+
+    #[test]
+    #[ignore = "requires a virtual device accepting both surround layouts"]
+    fn surround_negotiation() {
+        for (layout, channels) in [(AudioLayout::Surround51, 6), (AudioLayout::Surround71, 8)] {
+            let output = AudioOutput::with_layout(None, 0., layout).unwrap();
+            assert_eq!(output.channels(), channels);
+            output.append_samples(vec![0.; channels * 256]);
+            output.play();
+        }
     }
 
     #[test]

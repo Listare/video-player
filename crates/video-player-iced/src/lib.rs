@@ -14,6 +14,7 @@ pub use video_player_ui::{
 };
 
 mod player;
+pub use player::MediaAction;
 #[cfg(feature = "runner")]
 pub mod runner;
 mod widget;

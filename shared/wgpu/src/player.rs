@@ -9,9 +9,9 @@ use std::{
 
 use video_player_core::backend::{AudioOutput, InputMeter};
 use video_player_core::{
-    DecodeCapabilities, DecodeDevice, DecodeMethod, Decoder, Error, FrameEvent, HardwareBackend,
-    InputOptions, MediaInput as CoreMediaInput, PlaybackInfo, PlaybackStatus, PlayerOptions,
-    VideoFrameInfo, VideoStreamInfo,
+    ActiveTracks, DecodeCapabilities, DecodeDevice, DecodeMethod, Decoder, Error, FrameEvent,
+    HardwareBackend, InputOptions, MediaInput as CoreMediaInput, PlaybackInfo, PlaybackStatus,
+    PlayerOptions, Track, VideoFrameInfo, VideoStreamInfo,
 };
 
 #[path = "devices.rs"]
@@ -23,7 +23,7 @@ use devices::DecodeBackend;
 
 /// A decoded RGBA texture and its timing. Keep the frame alive until the last draw using it has been submitted.
 pub struct VideoFrame {
-    /// RGBA8 frame. The same texture can be bound by the caller as a sampled texture.
+    /// RGBA8 or RGB10A2 frame. The same texture can be bound by the caller as a sampled texture.
     ///
     /// The texture keeps this frame for as long as the `VideoFrame` is alive.
     /// Dropping it returns the texture to the player's pool, which may render a
@@ -33,8 +33,20 @@ pub struct VideoFrame {
     pub position: Duration,
     /// Length of the display interval at normal speed.
     pub duration: Duration,
+    /// Pixel aspect ratio, with unknown ratios normalized to 1:1.
+    pub sample_aspect_ratio: (u32, u32),
+    /// Clockwise display rotation in degrees.
+    pub rotation: u16,
+    /// Reflect horizontally after rotation.
+    pub mirrored: bool,
     /// Decoder and transfer mode used for this frame.
     pub path: DecodeMethod,
+    /// Output encoding for this texture.
+    pub output: crate::VideoOutput,
+    /// Source FFmpeg color primaries and transfer characteristic.
+    pub source_color: (i32, i32),
+    /// Static source HDR metadata, to forward only on passthrough surfaces.
+    pub hdr: crate::HdrMetadata,
     recycler: Option<Arc<video::Recycler>>,
 }
 
@@ -46,6 +58,9 @@ impl VideoFrame {
             duration: self.duration,
             width: self.texture.width(),
             height: self.texture.height(),
+            rotation: self.rotation,
+            mirrored: self.mirrored,
+            sample_aspect_ratio: self.sample_aspect_ratio,
             path: self.path,
         }
     }
@@ -238,8 +253,9 @@ impl AutoDecodeState {
     /// candidate.
     fn next_for_failure(&self) -> Option<usize> {
         let current = self.candidates.get(self.current)?;
-        if current.method.is_hardware() && !self.is_device_slow(current) {
-            if let Some((index, _)) =
+        if current.method.is_hardware()
+            && !self.is_device_slow(current)
+            && let Some((index, _)) =
                 self.candidates
                     .iter()
                     .enumerate()
@@ -248,9 +264,8 @@ impl AutoDecodeState {
                             && candidate.method.is_hardware()
                             && candidate.device_key == current.device_key
                     })
-            {
-                return Some(index);
-            }
+        {
+            return Some(index);
         }
         if let Some((index, _)) = self
             .candidates
@@ -454,6 +469,36 @@ impl Player {
     }
 }
 
+/// Repetition policy for seekable inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Repeat {
+    /// Stop at the end.
+    #[default]
+    Off,
+    /// Restart at the beginning.
+    All,
+    /// Repeat the half-open interval between two media timestamps.
+    Segment(Duration, Duration),
+}
+
+/// Notifications delivered synchronously on the playback thread.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum PlayerEvent {
+    /// The first frame was delivered to the application.
+    FirstFrame(VideoFrameInfo),
+    /// Dimensions, orientation or sample aspect ratio changed.
+    FormatChanged(VideoFrameInfo),
+    /// Playback status changed, including buffering and end of input.
+    Status(PlaybackStatus),
+    /// Frame and wall time spent in its delivery update, including demux and rendering.
+    Frame(VideoFrameInfo, Duration),
+    /// A stream switch was accepted, before any required seek preroll.
+    TrackChanged(Track),
+    /// An update returned an error.
+    Error(String),
+}
+
 /// A video decoder, playback clock and renderer bound to one wgpu device. Open paused, then call [Self::play] and drive [Self::update] from the render loop.
 pub struct Player {
     // The FFmpeg contexts must drop before the Vulkan device and extension names.
@@ -462,10 +507,17 @@ pub struct Player {
     backend: DecodeBackend,
     auto: Option<AutoDecodeState>,
     options: PlayerOptions,
+    overlay: Option<Arc<VideoFrame>>,
+    overlay_pixels: Vec<u8>,
     audio: Option<AudioOutput>,
+    tempo: Option<video_player_core::backend::Tempo>,
     video: VideoStreamInfo,
     input_meter: InputMeter,
     last_decoded_frame: Option<VideoFrameInfo>,
+    last_delivered: Option<VideoFrameInfo>,
+    repeat: Repeat,
+    event_hook: Option<Box<dyn FnMut(PlayerEvent) + Send>>,
+    reported_status: Option<PlaybackStatus>,
     decoded_video_frames: u64,
     delivered_video_frames: u64,
     skipped_video_frames: u64,
@@ -485,7 +537,7 @@ pub struct Player {
 /// An open demuxer that can be handed to the player after examining the stream.
 #[derive(Debug)]
 pub struct MediaInput {
-    inner: CoreMediaInput,
+    inner: Box<CoreMediaInput>,
 }
 
 /// A paused player whose first video frame has already been decoded and rendered.
@@ -539,8 +591,15 @@ impl MediaInput {
         options: &InputOptions,
     ) -> Result<Self, Error> {
         Ok(Self {
-            inner: CoreMediaInput::open_with_options(source, options)?,
+            inner: Box::new(CoreMediaInput::open_with_options(source, options)?),
         })
+    }
+
+    /// Reuse an already probed input, including the result of a background MediaProbe.
+    pub fn from_core(inner: CoreMediaInput) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
     }
 
     /// Metadata collected for the selected video stream.
@@ -657,7 +716,7 @@ impl MediaInput {
                 return Err(PrepareError {
                     error,
                     input: MediaInput {
-                        inner: CoreMediaInput::from_parts(decoder, video, capabilities),
+                        inner: Box::new(CoreMediaInput::from_parts(decoder, video, capabilities)),
                     },
                 });
             }
@@ -674,7 +733,7 @@ impl MediaInput {
                 Err(PrepareError {
                     error,
                     input: MediaInput {
-                        inner: CoreMediaInput::from_parts(decoder, video, capabilities),
+                        inner: Box::new(CoreMediaInput::from_parts(decoder, video, capabilities)),
                     },
                 })
             }
@@ -685,7 +744,16 @@ impl MediaInput {
     /// preference. Final profile negotiation and texture import can fail
     /// during playback, even for a method listed here.
     pub fn decode_methods(&self, adapter: &wgpu::Adapter) -> Vec<DecodeMethod> {
-        devices::methods(self.capabilities(), |backend| {
+        self.decode_methods_for(adapter, crate::SelectionOptions::default())
+    }
+
+    pub(crate) fn decode_methods_for(
+        &self,
+        adapter: &wgpu::Adapter,
+        selection: crate::SelectionOptions,
+    ) -> Vec<DecodeMethod> {
+        let caps = self.capabilities();
+        devices::methods(caps.backends(), caps.software, selection, |backend| {
             devices::can_import(adapter, backend, &self.video().codec)
         })
     }
@@ -852,7 +920,11 @@ impl Player {
         }
         decoder.start(options.audio, decode_device)?;
         let audio = if open_audio && decoder.has_audio() {
-            Some(AudioOutput::open(options.volume)?)
+            Some(AudioOutput::with_layout(
+                None,
+                options.volume,
+                options.audio_layout,
+            )?)
         } else {
             None
         };
@@ -870,15 +942,28 @@ impl Player {
     ) -> Self {
         let input_meter = InputMeter::new(Instant::now(), decoder.input_counters());
         Self {
+            renderer: video::Renderer::new(
+                device,
+                queue,
+                options.buffered_frames.get(),
+                options.output,
+                decoder.display_profile(),
+            ),
             decoder,
-            renderer: video::Renderer::new(device, queue, options.buffered_frames.get()),
             backend,
             auto: None,
             options,
             audio,
+            tempo: None,
+            overlay: None,
+            overlay_pixels: Vec::new(),
             video,
             input_meter,
             last_decoded_frame: None,
+            last_delivered: None,
+            repeat: Repeat::Off,
+            event_hook: None,
+            reported_status: None,
             decoded_video_frames: 0,
             delivered_video_frames: 0,
             skipped_video_frames: 0,
@@ -938,28 +1023,118 @@ impl Player {
         self.decoder.duration()
     }
 
+    /// Rasterize styled ASS or bitmap subtitles at the current clock.
+    /// Draw over the fitted video rectangle with premultiplied alpha.
+    pub fn subtitle_frame(&mut self) -> Option<Arc<VideoFrame>> {
+        if !self.decoder.has_overlay() {
+            self.overlay = None;
+            return None;
+        }
+        let (w, h) = self.video.dimensions.unwrap_or((1280, 720));
+        let (a, b) = self.video.sample_aspect_ratio.unwrap_or((1, 1));
+        let mut ratio = (w as f32 * a as f32) / (h as f32 * b as f32);
+        if matches!(self.video.rotation, 90 | 270) {
+            ratio = ratio.recip();
+        }
+        let width = (1080. * ratio).clamp(1., 1920.) as u32;
+        let height = (1920. / ratio).clamp(1., 1080.) as u32;
+        let position = self.position();
+        let (visible, changed) =
+            self.decoder
+                .render_subtitles(position, width, height, &mut self.overlay_pixels);
+        if !visible {
+            self.overlay = None;
+        } else if changed || self.overlay.is_none() {
+            let size = video::extent(width, height);
+            let texture = self.renderer.overlays.take(size, false).unwrap_or_else(|| {
+                self.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("subtitles"),
+                    size,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    view_formats: &[],
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                })
+            });
+            self.queue().write_texture(
+                texture.as_image_copy(),
+                &self.overlay_pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * width),
+                    rows_per_image: Some(height),
+                },
+                size,
+            );
+            self.overlay = Some(Arc::new(VideoFrame {
+                texture,
+                position,
+                duration: Duration::ZERO,
+                sample_aspect_ratio: (1, 1),
+                rotation: 0,
+                mirrored: false,
+                output: Default::default(),
+                hdr: Default::default(),
+                source_color: (0, 0),
+                path: DecodeMethod::Software,
+                recycler: Some(self.renderer.overlays.clone()),
+            }));
+        }
+        self.overlay.clone()
+    }
+
+    /// Plain-text subtitle overlay at the current clock position.
+    pub fn subtitle_text(&self) -> Option<String> {
+        if self.decoder.has_overlay() {
+            None
+        } else {
+            self.decoder.subtitles().at(self.position())
+        }
+    }
+
     /// Current rate relative to normal playback.
     pub fn speed(&self) -> f32 {
         self.speed
     }
 
     /// Change the playback rate while preserving the current media position.
-    /// Audio pitch changes along with the rate.
+    /// New audio samples use pitch-preserving time stretching.
     pub fn set_speed(&mut self, speed: f32) -> Result<(), Error> {
         if !(0.25..=4.0).contains(&speed) {
             return Err(Error::Configuration(
                 "playback speed must be within 0.25–4.0",
             ));
         }
+        if self.speed == speed {
+            return Ok(());
+        }
+        let replacement = self.new_tempo(speed)?;
+        if let (Some(tempo), Some(audio)) = (&mut self.tempo, &self.audio) {
+            audio.append_samples(tempo.process(&[])?);
+        }
+        self.tempo = replacement;
         self.clock = self.position();
         if self.is_playing() {
             self.playing_since = Some(Instant::now());
         }
         self.speed = speed;
-        if let Some(audio) = &self.audio {
-            audio.set_speed(speed);
-        }
         Ok(())
+    }
+
+    fn new_tempo(&self, speed: f32) -> Result<Option<video_player_core::backend::Tempo>, Error> {
+        self.audio
+            .as_ref()
+            .filter(|_| speed != 1.0)
+            .map(|audio| {
+                video_player_core::backend::Tempo::with_channels(
+                    audio.sample_rate(),
+                    speed,
+                    audio.channels(),
+                )
+            })
+            .transpose()
     }
 
     /// Current linear gain, where 1.0 is unity gain.
@@ -967,9 +1142,116 @@ impl Player {
         self.options.volume
     }
 
+    /// Set repetition for a seekable source. Segment boundaries use the playback clock.
+    pub fn set_repeat(&mut self, repeat: Repeat) -> Result<(), Error> {
+        if let Repeat::Segment(a, b) = repeat
+            && (a >= b || self.duration().is_some_and(|d| b > d))
+        {
+            return Err(Error::Configuration("invalid repeat interval"));
+        }
+        self.repeat = repeat;
+        Ok(())
+    }
+
+    /// Current repetition policy.
+    pub fn repeat(&self) -> Repeat {
+        self.repeat
+    }
+
+    /// Pause and advance to the next timestamp on a seekable video. Continue
+    /// calling update until seeking completes. Audio is repositioned as well.
+    pub fn step_forward(&mut self) -> Result<(), Error> {
+        if self.video.index.is_none() || self.seeking {
+            return Err(Error::Configuration(
+                "frame stepping requires a ready video",
+            ));
+        }
+        self.pause();
+        let Some(last) = self.last_delivered else {
+            return Ok(());
+        };
+        let mut next = self
+            .decoded
+            .iter()
+            .find(|f| f.position > last.position)
+            .map(|f| f.position);
+        for _ in 0..64 {
+            if next.is_some() || self.eof {
+                break;
+            }
+            if let Some(frame) = self.decode_next(false)?
+                && frame.position > last.position
+            {
+                next = Some(frame.position);
+                self.decoded.push_back(frame);
+            }
+        }
+        if let Some(next) = next {
+            self.seek(next)?;
+        }
+        Ok(())
+    }
+
+    /// Seek to a chapter by its position in the chapter list.
+    pub fn seek_chapter(&mut self, index: usize) -> Result<(), Error> {
+        let chapter = self
+            .video
+            .chapters
+            .get(index)
+            .ok_or(Error::Configuration("unknown chapter"))?;
+        self.seek(chapter.start)
+    }
+
+    /// Selected streams, including FFmpeg's default audio choice.
+    pub fn active_tracks(&self) -> ActiveTracks {
+        ActiveTracks {
+            video: self.video.index,
+            audio: self.decoder.audio_index(),
+            subtitle: self.decoder.subtitle_track(),
+            has_external: self.decoder.has_external_subtitle(),
+            seekable: self.decoder.can_seek(),
+        }
+    }
+
+    /// Replace one track in the open demuxer. Stream indices are absolute.
+    /// This preserves the clock, playing state, volume, speed and repeat policy.
+    /// Switching audio or video requires a seekable input. Live subtitles
+    /// start with the next matching packet.
+    pub fn select_track(&mut self, track: Track) -> Result<(), Error> {
+        if self.active_tracks().contains(track) {
+            return Ok(());
+        }
+        match track {
+            Track::Subtitle(_) if !self.decoder.can_seek() => {
+                self.decoder.select_track(track, self.position())?;
+            }
+            Track::ExternalSubtitle | Track::SubtitlesOff => {
+                self.decoder.select_track(track, self.position())?;
+            }
+            _ => {
+                self.reposition(self.position(), Some(track))?;
+                if matches!(track, Track::Video(_)) {
+                    self.video = self.decoder.video_info();
+                    self.last_decoded_frame = None;
+                    if let Some(auto) = &mut self.auto {
+                        auto.restart_ranking();
+                    }
+                }
+            }
+        }
+        if let Some(hook) = self.event_hook.as_mut() {
+            hook(PlayerEvent::TrackChanged(track));
+        }
+        Ok(())
+    }
+
     /// Jump to a media position, preserving the playing or paused state.
     /// Call [Self::update] while [Self::is_seeking] to decode through the target.
     pub fn seek(&mut self, position: Duration) -> Result<(), Error> {
+        self.reposition(position, None)
+    }
+
+    fn reposition(&mut self, position: Duration, track: Option<Track>) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Configuration(
                 "the player must be reopened after a decode error",
@@ -979,9 +1261,14 @@ impl Player {
         let replacement = self
             .audio
             .as_ref()
-            .map(|audio| audio.prepare_sink(self.volume(), self.speed))
+            .map(|audio| audio.prepare_sink(self.volume()))
             .transpose()?;
-        self.decoder.seek(position)?;
+        let tempo = self.new_tempo(self.speed)?;
+        match track {
+            Some(track) => self.decoder.select_track(track, position)?,
+            None => self.decoder.seek(position)?,
+        }
+        self.tempo = tempo;
         if let (Some(audio), Some(sink)) = (&mut self.audio, replacement) {
             audio.install_sink(sink);
         }
@@ -1004,6 +1291,47 @@ impl Player {
         self.seeking
     }
 
+    /// Negotiated mixer channel count (2, 6 or 8).
+    pub fn audio_channels(&self) -> Option<usize> {
+        self.audio.as_ref().map(AudioOutput::channels)
+    }
+
+    /// Selected CPAL name. None means system routing or no audio stream.
+    pub fn audio_device(&self) -> Option<&str> {
+        self.audio.as_ref().and_then(AudioOutput::name)
+    }
+
+    /// Switch to an output returned by audio_output_devices, or None for
+    /// the system default. Open the replacement before releasing the old sink.
+    pub fn set_audio_device(&mut self, name: Option<&str>) -> Result<(), Error> {
+        let Some(old) = &self.audio else {
+            return Err(Error::Configuration("no audio output is active"));
+        };
+        if old.name() == name && !old.lost() {
+            return Ok(());
+        }
+        let replacement = AudioOutput::with_layout(name, self.volume(), self.options.audio_layout)?;
+        let previous = self.audio.replace(replacement);
+        let position = self.position();
+        let result = if self.decoder.can_seek() {
+            self.seek(position)
+        } else {
+            self.new_tempo(self.speed).map(|tempo| {
+                let audio = self.audio.as_ref().unwrap();
+                self.tempo = tempo;
+                self.audio_start = audio.frame_offset(position);
+                self.audio_cursor = self.audio_start;
+                if self.is_playing() && !self.seeking {
+                    audio.play();
+                }
+            })
+        };
+        if result.is_err() {
+            self.audio = previous;
+        }
+        result
+    }
+
     /// Set linear gain. Negative or non-finite values return a configuration error.
     pub fn set_volume(&mut self, volume: f32) -> Result<(), Error> {
         if !volume.is_finite() || volume < 0.0 {
@@ -1020,7 +1348,11 @@ impl Player {
 
     /// Whether input has ended and both audio and video have finished playing.
     pub fn is_finished(&self) -> bool {
-        self.finished_at(self.position())
+        self.at_end(self.position())
+    }
+
+    fn at_end(&self, position: Duration) -> bool {
+        (self.repeat == Repeat::Off || !self.is_playing()) && self.finished_at(position)
     }
 
     fn finished_at(&self, position: Duration) -> bool {
@@ -1045,7 +1377,7 @@ impl Player {
             PlaybackStatus::Failed
         } else if self.seeking {
             PlaybackStatus::Seeking
-        } else if self.finished_at(position) {
+        } else if self.at_end(position) {
             PlaybackStatus::Finished
         } else if !self.is_playing() {
             PlaybackStatus::Paused
@@ -1088,9 +1420,73 @@ impl Player {
         }
     }
 
+    /// Install a callback for events observed by update. Keep callbacks brief.
+    pub fn on_event(&mut self, callback: impl FnMut(PlayerEvent) + Send + 'static) {
+        self.event_hook = Some(Box::new(callback));
+        self.reported_status = None;
+    }
+
+    /// Stop forwarding playback events.
+    pub fn clear_event_hook(&mut self) {
+        self.event_hook = None;
+    }
+
     /// Pump demux/decoding and return the newest frame due at the playback clock.
     /// Call regularly on the render thread. It also supports preroll while paused.
     pub fn update(&mut self) -> Result<Option<VideoFrame>, Error> {
+        let started = Instant::now();
+        let result = self.advance();
+        let status = self.status();
+        let elapsed = started.elapsed();
+        if let Ok(Some(frame)) = &result {
+            let info = frame.info();
+            let previous = self.last_delivered.replace(info);
+            if let Some(hook) = &mut self.event_hook {
+                match previous {
+                    None => hook(PlayerEvent::FirstFrame(info)),
+                    Some(old)
+                        if old.width != info.width
+                            || old.height != info.height
+                            || old.rotation != info.rotation
+                            || old.mirrored != info.mirrored
+                            || old.sample_aspect_ratio != info.sample_aspect_ratio =>
+                    {
+                        hook(PlayerEvent::FormatChanged(info))
+                    }
+                    _ => {}
+                }
+                hook(PlayerEvent::Frame(info, elapsed));
+            }
+        }
+        if let Some(hook) = &mut self.event_hook {
+            if let Err(error) = &result {
+                hook(PlayerEvent::Error(error.to_string()));
+            }
+            if self.reported_status.replace(status) != Some(status) {
+                hook(PlayerEvent::Status(status));
+            }
+        }
+        result
+    }
+
+    pub(crate) fn interrupted_input(&self, error: &Error) -> bool {
+        self.decoder.is_input_error(error) && crate::worker::reconnect::transient(error)
+    }
+
+    fn advance(&mut self) -> Result<Option<VideoFrame>, Error> {
+        if self.audio.as_ref().is_some_and(AudioOutput::lost) {
+            self.set_audio_device(None)?;
+        }
+        if self.is_playing() && !self.seeking && !self.failed {
+            let position = self.position();
+            match self.repeat {
+                Repeat::All if self.finished_at(position) => self.seek(Duration::ZERO)?,
+                Repeat::Segment(a, b) if position >= b || self.finished_at(position) => {
+                    self.seek(a)?
+                }
+                _ => {}
+            }
+        }
         if self.failed {
             return Err(Error::Configuration(
                 "the player must be reopened after a decode error",
@@ -1118,6 +1514,7 @@ impl Player {
             }
             Err(error) => {
                 if self.auto.is_some()
+                    && !self.interrupted_input(&error)
                     && matches!(
                         error,
                         Error::Hardware(_) | Error::Ffmpeg { .. } | Error::InvalidFrame
@@ -1593,7 +1990,11 @@ impl Player {
     ) -> Result<(), Error> {
         Self::start_decoder(&mut self.decoder, decode_device, options, false)?;
         if self.audio.is_none() && options.audio && self.decoder.has_audio() {
-            self.audio = Some(AudioOutput::open(options.volume)?);
+            self.audio = Some(AudioOutput::with_layout(
+                None,
+                options.volume,
+                options.audio_layout,
+            )?);
         }
         self.backend = backend.clone();
         self.last_decoded_frame = None;
@@ -1629,12 +2030,11 @@ impl Player {
         if !did_seek && let Some(frame) = self.decoded.front() {
             let pts = frame.position;
             let volume = self.volume();
-            let speed = self.speed;
             let playing = self.is_playing();
             self.clock = pts;
             self.next_video_pts = pts.saturating_add(frame.duration);
             if let Some(audio) = &mut self.audio
-                && let Ok(sink) = audio.prepare_sink(volume, speed)
+                && let Ok(sink) = audio.prepare_sink(volume)
             {
                 audio.install_sink(sink);
                 self.audio_start = audio.frame_offset(pts);
@@ -1663,6 +2063,7 @@ impl Player {
                     .decoded
                     .back()
                     .is_some_and(|frame| frame.position >= horizon)
+                || (self.video.index.is_none() && self.next_video_pts > horizon)
                 || self.audio_buffer_full()
             {
                 break;
@@ -1675,7 +2076,11 @@ impl Player {
             }
         }
         if self.seeking {
-            if !self.eof && self.decoded.is_empty() && !self.audio_buffer_full() {
+            if !self.eof
+                && self.decoded.is_empty()
+                && !self.audio_buffer_full()
+                && (self.video.index.is_some() || self.next_video_pts <= self.clock)
+            {
                 self.seek_frame = ready;
                 return Ok(None);
             }
@@ -1711,6 +2116,14 @@ impl Player {
                 self.decoded_video_frames += 1;
                 // Decode every packet to keep references intact, but skip pixel
                 // conversion when this frame has already missed its display interval.
+                if self.seeking
+                    && self
+                        .next_video_pts
+                        .saturating_add(Duration::from_millis(250))
+                        < self.clock
+                {
+                    return Ok(None);
+                }
                 if playing
                     && self.delivered_video_frames > 0
                     && self.next_video_pts <= self.position()
@@ -1729,12 +2142,49 @@ impl Player {
                     position,
                     duration,
                     path,
+                    rotation: info.rotation as u16,
+                    mirrored: info.mirrored != 0,
+                    output: self.options.output,
+                    source_color: (info.primaries, info.transfer),
+                    hdr: info.hdr,
+                    sample_aspect_ratio: if info.sar_num > 0 && info.sar_den > 0 {
+                        (info.sar_num as u32, info.sar_den as u32)
+                    } else {
+                        (1, 1)
+                    },
                     recycler: Some(self.renderer.recycler()),
                 };
                 self.last_decoded_frame = Some(frame.info());
                 return Ok(Some(frame));
             }
-            FrameEvent::Audio(pts) => self.enqueue_audio(Some(pts))?,
+            FrameEvent::Audio(pts) => {
+                self.enqueue_audio(Some(pts))?;
+                if self.video.index.is_none() {
+                    if let Some(audio) = &self.audio {
+                        self.next_video_pts = Duration::from_secs_f64(
+                            self.audio_cursor as f64 / f64::from(audio.sample_rate()),
+                        );
+                    }
+                    // Preserve the prepared-player contract for audio-only sources.
+                    if self.last_decoded_frame.is_none() {
+                        let frame = VideoFrame {
+                            texture: self.renderer.audio_placeholder(),
+                            position: Duration::ZERO,
+                            duration: Duration::ZERO,
+                            rotation: 0,
+                            mirrored: false,
+                            output: self.options.output,
+                            source_color: (0, 0),
+                            hdr: Default::default(),
+                            sample_aspect_ratio: (1, 1),
+                            path: DecodeMethod::Software,
+                            recycler: None,
+                        };
+                        self.last_decoded_frame = Some(frame.info());
+                        return Ok(Some(frame));
+                    }
+                }
+            }
         }
         Ok(None)
     }
@@ -1782,35 +2232,54 @@ impl Player {
         let flush = pts.is_none();
         if let Some(audio) = &self.audio {
             let rate = audio.sample_rate();
-            let capacity = self.decoder.audio_at_rate(&mut [], 0, flush, rate)?;
+            let channels = audio.channels();
+            let capacity = self
+                .decoder
+                .audio_interleaved(&mut [], 0, flush, rate, channels)?;
             if capacity != 0 {
-                let mut samples = vec![0.0f32; capacity as usize * 2];
-                let frames = self
-                    .decoder
-                    .audio_at_rate(&mut samples, capacity, flush, rate)?;
-                samples.truncate(frames as usize * 2);
+                let mut samples = vec![0.0f32; capacity as usize * channels];
+                let frames = self.decoder.audio_interleaved(
+                    &mut samples,
+                    capacity,
+                    flush,
+                    rate,
+                    channels,
+                )?;
+                samples.truncate(frames as usize * channels);
                 if let Some(pts) = pts.filter(|pts| *pts != i64::MIN) {
                     let start = audio.frame_offset(Duration::from_micros(pts.max(0) as u64));
                     let tolerance = u64::from(rate) / 100;
                     let gap = start.saturating_sub(self.audio_cursor);
                     // Ignore small differences from timestamp rounding and resampler latency.
                     if gap > tolerance {
-                        let count = usize::try_from(gap.saturating_mul(2)).map_err(|_| {
-                            Error::Configuration("audio timestamp exceeds address space")
-                        })?;
-                        audio.append_silence(count);
+                        let count =
+                            usize::try_from(gap.saturating_mul(channels as u64)).map_err(|_| {
+                                Error::Configuration("audio timestamp exceeds address space")
+                            })?;
+                        audio.append_silence(
+                            ((count / channels) as f64 / f64::from(self.speed)).round() as usize
+                                * channels,
+                        );
                         self.audio_cursor = start;
                     } else if start < self.audio_start
                         || self.audio_cursor.saturating_sub(start) > tolerance
                     {
                         let overlap = self.audio_cursor.saturating_sub(start).min(frames as u64);
-                        samples.drain(..overlap as usize * 2);
+                        samples.drain(..overlap as usize * channels);
                     }
                 }
                 if !samples.is_empty() {
-                    self.audio_cursor = self.audio_cursor.saturating_add(samples.len() as u64 / 2);
-                    audio.append_samples(samples);
+                    self.audio_cursor = self
+                        .audio_cursor
+                        .saturating_add((samples.len() / channels) as u64);
+                    audio.append_samples(match &mut self.tempo {
+                        Some(tempo) => tempo.process(&samples)?,
+                        None => samples,
+                    });
                 }
+            }
+            if flush && let Some(mut tempo) = self.tempo.take() {
+                audio.append_samples(tempo.process(&[])?);
             }
         }
         Ok(())
@@ -1895,7 +2364,6 @@ mod tests {
             node: None,
             decode_config: None,
             device_key: key.into(),
-            device_name: None,
             label: key.into(),
         }
     }

@@ -67,11 +67,41 @@ impl std::str::FromStr for HardwareBackend {
     }
 }
 
+/// Preferred speaker layout. Surround requests can fall back to fewer speakers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AudioLayout {
+    /// Follow the device default.
+    #[default]
+    Device,
+    /// Left and right.
+    Stereo,
+    /// Front pair, center, LFE and rear pair.
+    Surround51,
+    /// 5.1 plus side pair.
+    Surround71,
+}
+
+/// Color encoding of decoded textures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoOutput {
+    /// Tone-map to SDR RGBA8.
+    #[default]
+    Sdr8,
+    /// Tone-map to SDR RGB10A2.
+    Sdr10,
+    /// Preserve source transfer and primaries in RGB10A2 for a matching surface.
+    Passthrough10,
+}
+
 /// Playback settings shared by manual and automatic decoder selection.
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerOptions {
+    /// Output texture encoding.
+    pub output: VideoOutput,
     /// False disables audio decoding and permits playback without an output device.
     pub audio: bool,
+    /// Preferred audio layout.
+    pub audio_layout: AudioLayout,
     /// Initial linear audio gain. 0.0 is silent and 1.0 is unity gain.
     pub volume: f32,
     /// Decode ahead of the playback clock, subject to the frame queue limit.
@@ -83,10 +113,41 @@ pub struct PlayerOptions {
 impl Default for PlayerOptions {
     fn default() -> Self {
         Self {
-            audio: true,
+            output: VideoOutput::default(),
+            audio_layout: AudioLayout::Device,
+            audio: cfg!(feature = "audio"),
             volume: 1.0,
             buffer_ahead: Duration::from_millis(150),
             buffered_frames: NonZeroUsize::new(8).unwrap(),
         }
+    }
+}
+
+/// Precomputed sRGB to monitor RGB transform. Cheap to clone across reopens.
+#[derive(Clone)]
+pub struct DisplayProfile(std::sync::Arc<[u32]>);
+impl std::fmt::Debug for DisplayProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DisplayProfile")
+    }
+}
+impl DisplayProfile {
+    /// Load a trusted RGB monitor profile using Little CMS.
+    #[cfg(feature = "icc")]
+    pub fn from_icc(data: &[u8]) -> Result<Self, crate::Error> {
+        unsafe extern "C" {
+            fn vp_icc(data: *const u8, length: u32, lut: *mut u32) -> i32;
+        }
+        let error = || crate::Error::Configuration("invalid RGB display profile");
+        let length = u32::try_from(data.len()).map_err(|_| error())?;
+        let mut lut = vec![0; 33 * 33 * 33];
+        if length == 0 || unsafe { vp_icc(data.as_ptr(), length, lut.as_mut_ptr()) } == 0 {
+            return Err(error());
+        }
+        Ok(Self(lut.into()))
+    }
+    #[doc(hidden)]
+    pub fn lut(&self) -> &[u32] {
+        &self.0
     }
 }

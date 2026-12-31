@@ -161,6 +161,7 @@ pub enum SourceResolveReason {
 }
 
 /// Result of polling a [`SourceProvider`].
+#[allow(clippy::large_enum_variant)] // Keep the public Ready(PlayerRequest) constructor.
 pub enum SourceState {
     /// Resolution is still in progress. The UI will poll again.
     Pending,
@@ -479,9 +480,8 @@ impl SelectionOptions {
             .iter()
             .flat_map(|adapter| {
                 input
-                    .decode_methods(adapter)
+                    .decode_methods_for(adapter, self)
                     .into_iter()
-                    .filter(|&method| self.allows(method))
                     .filter_map(|method| {
                         let candidate = DecoderCandidate {
                             adapter,
@@ -494,36 +494,6 @@ impl SelectionOptions {
             })
             .collect();
         candidates.sort_by_key(|candidate| (hooks.rank(candidate), default_rank(candidate.method)));
-
-        #[cfg(feature = "tracing")]
-        {
-            let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
-            for candidate in &candidates {
-                let device = if candidate.method == DecodeMethod::Software {
-                    "CPU"
-                } else if candidate.method.is_zero_copy() && !candidate.info.name.is_empty() {
-                    candidate.info.name.as_str()
-                } else {
-                    "unknown"
-                };
-                let method = format!("{:?}", candidate.method);
-                if let Some((_, methods)) = groups.iter_mut().find(|(name, _)| *name == device) {
-                    methods.push(method);
-                } else {
-                    groups.push((device, vec![method]));
-                }
-            }
-            let grouped = groups
-                .into_iter()
-                .map(|(device, methods)| format!("{device}: [{}]", methods.join(", ")))
-                .collect::<Vec<_>>()
-                .join("; ");
-            tracing::info!(
-                candidates = %grouped,
-                runtime_monitoring = false,
-                "Prepared decoder candidates"
-            );
-        }
 
         let mut last_error = Error::Hardware("no decoder matches the requested options");
         for candidate in candidates {

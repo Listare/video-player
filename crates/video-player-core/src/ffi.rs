@@ -82,6 +82,38 @@ pub struct FrameInfo {
     pub pts: i64,
     /// Frame duration in microseconds, or zero if unknown.
     pub duration: i64,
+    /// Sample aspect ratio numerator, zero if unknown.
+    pub sar_num: i32,
+    /// Sample aspect ratio denominator.
+    pub sar_den: i32,
+    /// Clockwise display rotation in degrees (quarter turns only).
+    pub rotation: i32,
+    /// FFmpeg AVColorPrimaries.
+    pub primaries: i32,
+    /// FFmpeg AVColorTransferCharacteristic.
+    pub transfer: i32,
+    /// Horizontal reflection after rotation.
+    pub mirrored: i32,
+    /// Source mastering and content light levels.
+    pub hdr: HdrMetadata,
+}
+
+/// HDR10 static metadata. Absent fields are zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct HdrMetadata {
+    /// Red, green and blue xy pairs in units of 0.00002.
+    pub primaries: [[u32; 2]; 3],
+    /// White xy in units of 0.00002.
+    pub white: [u32; 2],
+    /// Minimum mastering luminance in 0.0001 cd/m².
+    pub min_luma: u32,
+    /// Maximum mastering luminance in 0.0001 cd/m².
+    pub max_luma: u32,
+    /// Maximum content light level in cd/m².
+    pub max_cll: u32,
+    /// Maximum frame average light level in cd/m².
+    pub max_fall: u32,
 }
 
 #[cfg(target_os = "linux")]
@@ -143,6 +175,34 @@ pub struct MediaInfo {
     pub width: c_int,
     pub height: c_int,
     pub methods: std::ffi::c_uint,
+    pub index: i32,
+    pub sar_num: i32,
+    pub sar_den: i32,
+    pub rotation: i32,
+    pub mirrored: i32,
+    pub fps_num: i32,
+    pub fps_den: i32,
+    pub bit_rate: i64,
+    pub title: *const c_char,
+    pub primaries: *const c_char,
+    pub transfer: *const c_char,
+    pub matrix: *const c_char,
+    pub range: *const c_char,
+    pub tracks: u32,
+    pub chapters: u32,
+}
+
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct TrackInfo {
+    pub kind: *const c_char,
+    pub codec: *const c_char,
+    pub title: *const c_char,
+    pub language: *const c_char,
+    pub channels: i32,
+    pub sample_rate: i32,
+    pub preferred: i32,
+    pub selectable: i32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -165,7 +225,34 @@ unsafe extern "C" {
         names: *const *const c_char,
         values: *const *const c_char,
         count: usize,
+        video_index: i32,
+        audio_index: i32,
+        subtitle_index: i32,
+        cancelled: Option<extern "C" fn(*mut c_void) -> c_int>,
+        opaque: *mut c_void,
     ) -> c_int;
+    pub fn vp_external_ass(decoder: *mut c_void, data: *mut u8, size: i32) -> i32;
+    pub fn vp_has_overlay(decoder: *mut c_void, external: i32) -> i32;
+    pub fn vp_overlay(
+        decoder: *mut c_void,
+        external: i32,
+        pts: i64,
+        w: i32,
+        h: i32,
+        pixels: *mut u8,
+    ) -> i32;
+    pub fn vp_subtitle(decoder: *const c_void, size: *mut i32, ass: *mut i32) -> *const u8;
+    pub fn vp_audio_index(decoder: *const c_void) -> i32;
+    pub fn vp_input_error(decoder: *const c_void) -> i32;
+    pub fn vp_can_seek(decoder: *const c_void) -> i32;
+    pub fn vp_select_track(decoder: *mut c_void, slot: i32, index: i32, position: i64) -> i32;
+    pub fn vp_track(decoder: *const c_void, index: u32, info: *mut TrackInfo);
+    pub fn vp_chapter(
+        decoder: *const c_void,
+        index: u32,
+        start: *mut i64,
+        end: *mut i64,
+    ) -> *const c_char;
     pub fn vp_media_info(decoder: *const c_void, info: *mut MediaInfo);
     pub fn vp_device_create(
         out: *mut *mut c_void,
@@ -203,6 +290,13 @@ unsafe extern "C" {
     pub fn vp_d3d12_frame(decoder: *const c_void, device: usize, frame: *mut D3d12Frame) -> c_int;
     #[cfg(windows)]
     pub fn vp_d3d11_shared_frame(decoder: *mut c_void, frame: *mut D3d11SharedFrame) -> c_int;
+    pub fn vp_planes(
+        decoder: *mut c_void,
+        data: *mut u8,
+        size: usize,
+        width: i32,
+        height: i32,
+    ) -> c_int;
     pub fn vp_rgba(
         decoder: *mut c_void,
         destination: *mut u8,
@@ -216,6 +310,7 @@ unsafe extern "C" {
         capacity: c_int,
         flush: c_int,
         output_rate: c_int,
+        channels: c_int,
     ) -> c_int;
     pub fn vp_error(code: c_int, output: *mut c_char, size: usize);
 }

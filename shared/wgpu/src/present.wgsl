@@ -1,7 +1,11 @@
 @group(0) @binding(0) var frame_texture: texture_2d<f32>;
 @group(0) @binding(1) var frame_sampler: sampler;
 // Top-left clip coordinate and signed clip-space size.
-@group(0) @binding(2) var<uniform> rectangle: vec4<f32>;
+struct Geometry {
+    rectangle: vec4<f32>,
+    transform: vec4<f32>,
+}
+@group(0) @binding(2) var<uniform> geometry: Geometry;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -15,7 +19,11 @@ fn vertex(@builtin(vertex_index) index: u32) -> VertexOutput {
         vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0),
     );
     let uv = corners[index];
-    return VertexOutput(vec4(rectangle.xy + uv * rectangle.zw, 0.0, 1.0), uv);
+    let rectangle = geometry.rectangle;
+    let m = geometry.transform;
+    let delta = uv - vec2(0.5);
+    let source = vec2(dot(m.xy, delta), dot(m.zw, delta)) + vec2(0.5);
+    return VertexOutput(vec4(rectangle.xy + uv * rectangle.zw, 0.0, 1.0), source);
 }
 
 @fragment

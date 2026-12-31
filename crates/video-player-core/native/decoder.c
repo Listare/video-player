@@ -1,3 +1,5 @@
+#include <math.h>
+#include <libavutil/display.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -44,7 +46,10 @@ typedef struct ProbePacket {
     struct ProbePacket *next;
 } ProbePacket;
 
+#include "subtitles.h"
+
 typedef struct {
+    Captions captions;
     AVFormatContext *input;
     AVCodecContext *codec[2];
     const AVCodec *video_codec;
@@ -59,9 +64,9 @@ typedef struct {
     struct SwsContext *scaler;
     SwrContext *resampler;
     AVChannelLayout previous_layout;
-    int previous_rate, output_rate;
+    int previous_rate, output_rate, output_channels;
     int previous_format;
-    int stream[2], active, eof, flush;
+    int subtitle, requested_audio, stream[2], active, eof, flush;
     int vaapi_requested, hardware_format_unavailable;
     int64_t origin;
     uint64_t video_packet_bytes, audio_packet_bytes;
@@ -92,6 +97,10 @@ typedef struct {
     int width, height, crop_left, crop_top, crop_right, crop_bottom;
     int full_range, matrix;
     int64_t pts, duration;
+    int sar_num, sar_den, rotation, primaries, transfer, mirrored;
+    struct {
+        uint32_t primaries[3][2], white[2], min_luma, max_luma, max_cll, max_fall;
+    } hdr;
 } FrameInfo;
 
 static int codec_supports(const AVCodec *codec, enum AVHWDeviceType type) {
@@ -179,14 +188,15 @@ static enum AVPixelFormat choose_format(AVCodecContext *ctx, const enum AVPixelF
                 continue;
             AVHWFramesContext *frames = (void *)ref->data;
             AVVulkanFramesContext *vk = frames->hwctx;
-            if (frames->sw_format != AV_PIX_FMT_NV12) {
+            if (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_P010) {
                 av_buffer_unref(&ref);
                 continue;
             }
             vk->img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             vk->usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
             if (av_hwframe_ctx_init(ref) >= 0 && vk->nb_layers == 1 &&
-                vk->format[0] == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) {
+                (vk->format[0] == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+                 vk->format[0] == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)) {
                 av_buffer_unref(&ctx->hw_frames_ctx);
                 ctx->hw_frames_ctx = ref;
                 return *format;
@@ -272,6 +282,7 @@ static void release_d3d11_shared(Decoder *decoder) {
 #endif
 
 void vp_reset(Decoder *decoder) {
+    clear_embedded(&decoder->captions);
 #ifdef _WIN32
     release_d3d11_shared(decoder);
 #endif
@@ -295,6 +306,7 @@ void vp_close(Decoder *decoder) {
     if (!decoder)
         return;
     vp_reset(decoder);
+    free_captions(&decoder->captions);
     clear_probe_packets(decoder);
     avformat_close_input(&decoder->input);
     free(decoder);
@@ -315,6 +327,10 @@ void vp_commit_first_frame(Decoder *decoder) {
 
 static int receive_packet(Decoder *decoder, AVPacket *packet) {
     int result = av_read_frame(decoder->input, packet);
+    /* Some demuxers translate a broken HTTP read into an ordinary EOF. */
+    const AVIOContext *io = decoder->input->pb;
+    if (result == AVERROR_EOF && io && io->error < 0 && io->error != AVERROR_EOF)
+        return io->error;
     if (result >= 0 && packet->size > 0) {
         if (packet->stream_index == decoder->stream[0])
             decoder->video_packet_bytes += (uint64_t)packet->size;
@@ -394,7 +410,7 @@ static int open_codec(Decoder *decoder, int slot, enum AVMediaType type) {
         codec = decoder->hardware ? find_hardware_decoder(codec, device_type(decoder))
                                   : find_software_decoder(codec);
     } else {
-        result = av_find_best_stream(decoder->input, type, -1, -1, &codec, 0);
+        result = av_find_best_stream(decoder->input, type, decoder->requested_audio, -1, &codec, 0);
         if (result < 0)
             return result;
         decoder->stream[slot] = result;
@@ -462,31 +478,89 @@ int vp_init(void (*sink)(int, const char *)) {
     return avformat_network_init();
 }
 
+int vp_external_ass(Decoder *d, char *data, int size) {
+#ifdef VP_ASS
+    if (ass_ready(&d->captions,d->input)) {
+        d->captions.external = ass_read_memory(d->captions.library,data,size,NULL);
+        return d->captions.external != NULL;
+    }
+#else
+    (void)d; (void)data; (void)size;
+#endif
+    return 0;
+}
+
+int vp_has_overlay(Decoder *d, int external) {
+#ifdef VP_ASS
+    if (external) return d->captions.external != NULL;
+    if (d->captions.embedded) return 1;
+#endif
+    return !external && d->captions.codec != NULL;
+}
+
+int vp_overlay(Decoder *d, int external, int64_t pts, int w, int h, uint8_t *pixels) {
+    return draw_caption(&d->captions,external,pts,w,h,pixels);
+}
+
+static int supported_subtitle(enum AVCodecID id) {
+    return bitmap_codec(id) || id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SUBRIP || id == AV_CODEC_ID_WEBVTT ||
+           id == AV_CODEC_ID_MOV_TEXT || id == AV_CODEC_ID_TEXT;
+}
+
 int vp_probe(Decoder **out, const char *source, const char *const *names,
-             const char *const *values, size_t count) {
+             const char *const *values, size_t count, int video_index, int audio_index, int subtitle_index,
+             int (*cancelled)(void *), void *opaque) {
     Decoder *decoder = calloc(1, sizeof(*decoder));
     if (!decoder)
         return AVERROR(ENOMEM);
+    decoder->requested_audio = audio_index;
+    decoder->subtitle = subtitle_index;
     decoder->stream[0] = decoder->stream[1] = decoder->active = -1;
     AVDictionary *options = NULL;
     int result = 0;
     for (size_t index = 0; index < count && result >= 0; index++)
         result = av_dict_set(&options, names[index], values[index], 0);
+    if (result >= 0 && cancelled) {
+        decoder->input = avformat_alloc_context();
+        if (!decoder->input)
+            result = AVERROR(ENOMEM);
+        else
+            decoder->input->interrupt_callback = (AVIOInterruptCB){cancelled, opaque};
+    }
     if (result >= 0)
         result = avformat_open_input(&decoder->input, source, NULL, &options);
     av_dict_free(&options);
     if (result >= 0)
         result = avformat_find_stream_info(decoder->input, NULL);
-    if (result >= 0) {
-        result = av_find_best_stream(decoder->input, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder->video_codec, 0);
-        if (result == AVERROR_DECODER_NOT_FOUND)
-            result = av_find_best_stream(decoder->input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (result >= 0 && subtitle_index >= 0) {
+        if ((unsigned)subtitle_index >= decoder->input->nb_streams)
+            result = AVERROR_STREAM_NOT_FOUND;
+        else {
+            enum AVCodecID id = decoder->input->streams[subtitle_index]->codecpar->codec_id;
+            if (!supported_subtitle(id))
+                result = AVERROR(ENOSYS);
+        }
+        if (result < 0) {
+            vp_close(decoder);
+            return result;
+        }
     }
-    if (result < 0) {
+    if (result >= 0 && audio_index >= 0 &&
+        ((unsigned)audio_index >= decoder->input->nb_streams ||
+         decoder->input->streams[audio_index]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO))
+        result = AVERROR_STREAM_NOT_FOUND;
+    if (result >= 0) {
+        result = av_find_best_stream(decoder->input, AVMEDIA_TYPE_VIDEO, video_index, -1, &decoder->video_codec, 0);
+        if (result == AVERROR_DECODER_NOT_FOUND)
+            result = av_find_best_stream(decoder->input, AVMEDIA_TYPE_VIDEO, video_index, -1, NULL, 0);
+    }
+    int audio_only = result == AVERROR_STREAM_NOT_FOUND && video_index < 0 && decoder->input &&
+        av_find_best_stream(decoder->input, AVMEDIA_TYPE_AUDIO, audio_index, -1, NULL, 0) >= 0;
+    if (result < 0 && !audio_only) {
         vp_close(decoder);
         return result;
     }
-    decoder->stream[0] = result;
+    decoder->stream[0] = audio_only ? -1 : result;
     if (decoder->input->start_time != AV_NOPTS_VALUE)
         decoder->origin = decoder->input->start_time;
     *out = decoder;
@@ -497,16 +571,133 @@ typedef struct {
     const char *codec, *profile;
     int width, height;
     unsigned int methods;
+    int index, sar_num, sar_den, rotation, mirrored, fps_num, fps_den;
+    int64_t bit_rate;
+    const char *title, *primaries, *transfer, *matrix, *range;
+    unsigned int tracks, chapters;
 } MediaInfo;
 
+static const char *tag(const AVDictionary *dict, const char *key) {
+    const AVDictionaryEntry *entry = av_dict_get(dict, key, NULL, 0);
+    return entry ? entry->value : NULL;
+}
+
+#include <libavutil/mastering_display_metadata.h>
+static const void *color_data(const AVStream *stream, const AVFrame *frame,
+    enum AVFrameSideDataType ft, enum AVPacketSideDataType pt, size_t size) {
+    const AVFrameSideData *f = av_frame_get_side_data(frame, ft);
+    if (f && f->size >= size) return f->data;
+    const AVCodecParameters *par = stream->codecpar;
+    const AVPacketSideData *p = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, pt);
+    return p && p->size >= size ? p->data : NULL;
+}
+
+static uint32_t scaled(AVRational q, int scale) {
+    return q.den > 0 ? av_clip64(av_rescale(q.num, scale, q.den), 0, UINT32_MAX) : 0;
+}
+
+static void mastering(const AVStream *s, const AVFrame *f, FrameInfo *info) {
+    const AVMasteringDisplayMetadata *m = color_data(s,f,AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+        AV_PKT_DATA_MASTERING_DISPLAY_METADATA,sizeof(*m));
+    if (m && m->has_primaries) {
+        for (int j=0; j<2; j++) {
+            for (int i=0; i<3; i++)
+                info->hdr.primaries[i][j] = scaled(m->display_primaries[i][j],50000);
+            info->hdr.white[j] = scaled(m->white_point[j],50000);
+        }
+    }
+    if (m && m->has_luminance) {
+        info->hdr.min_luma = scaled(m->min_luminance,10000);
+        info->hdr.max_luma = scaled(m->max_luminance,10000);
+    }
+    const AVContentLightMetadata *l = color_data(s,f,AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+        AV_PKT_DATA_CONTENT_LIGHT_LEVEL,sizeof(*l));
+    if (l) {
+        info->hdr.max_cll = l->MaxCLL;
+        info->hdr.max_fall = l->MaxFALL;
+    }
+}
+
+static int rotation(const AVStream *stream, const AVFrame *frame, int *mirrored) {
+    const AVFrameSideData *side = frame ? av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX) : NULL;
+    const AVCodecParameters *par = stream->codecpar;
+    const AVPacketSideData *packet = av_packet_side_data_get(par->coded_side_data,
+        par->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+    const uint8_t *data = NULL;
+    if (side && side->size >= 9 * sizeof(int32_t))
+        data = side->data;
+    else if (packet && packet->size >= 9 * sizeof(int32_t))
+        data = packet->data;
+    if (!data)
+        return 0;
+    int32_t m[9];
+    memcpy(m, data, sizeof(m));
+    *mirrored = (double)m[0]*m[4] < (double)m[1]*m[3];
+    if (*mirrored) {
+        if (m[0] == INT32_MIN || m[3] == INT32_MIN || m[6] == INT32_MIN) return 0;
+        av_display_matrix_flip(m, 1, 0);
+    }
+    double degrees = -av_display_rotation_get(m);
+    if (!isfinite(degrees))
+        return 0;
+    int turns = (int)round(degrees / 90);
+    return fabs(degrees - turns * 90) < 1 ? (turns + 4) % 4 * 90 : 0;
+}
+
+typedef struct {
+    const char *kind, *codec, *title, *language;
+    int channels, sample_rate, preferred, selectable;
+} TrackInfo;
+
+void vp_track(const Decoder *decoder, unsigned int index, TrackInfo *out) {
+    if (index >= decoder->input->nb_streams)
+        return;
+    const AVStream *stream = decoder->input->streams[index];
+    const AVCodecParameters *p = stream->codecpar;
+    *out = (TrackInfo){av_get_media_type_string(p->codec_type), avcodec_get_name(p->codec_id),
+        tag(stream->metadata, "title"), tag(stream->metadata, "language"),
+        p->ch_layout.nb_channels, p->sample_rate, !!(stream->disposition & AV_DISPOSITION_DEFAULT),
+        p->codec_type == AVMEDIA_TYPE_AUDIO ||
+        (p->codec_type == AVMEDIA_TYPE_VIDEO && !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC)) ||
+        (p->codec_type == AVMEDIA_TYPE_SUBTITLE && supported_subtitle(p->codec_id))};
+}
+
+const char *vp_chapter(const Decoder *decoder, unsigned int index, int64_t *start, int64_t *end) {
+    if (index >= decoder->input->nb_chapters)
+        return NULL;
+    const AVChapter *chapter = decoder->input->chapters[index];
+    *start = av_sat_sub64(av_rescale_q(chapter->start, chapter->time_base, AV_TIME_BASE_Q), decoder->origin);
+    *end = av_sat_sub64(av_rescale_q(chapter->end, chapter->time_base, AV_TIME_BASE_Q), decoder->origin);
+    return tag(chapter->metadata, "title");
+}
+
 void vp_media_info(const Decoder *decoder, MediaInfo *out) {
+    if (decoder->stream[0] < 0) {
+        *out = (MediaInfo){0};
+        out->index = -1;
+        out->methods = 1;
+        out->title = tag(decoder->input->metadata, "title");
+        out->tracks = decoder->input->nb_streams;
+        out->chapters = decoder->input->nb_chapters;
+        return;
+    }
     const AVCodecParameters *video = decoder->input->streams[decoder->stream[0]]->codecpar;
     const AVCodec *codec = decoder->video_codec;
+    AVStream *stream = decoder->input->streams[decoder->stream[0]];
+    AVRational sar = av_guess_sample_aspect_ratio(decoder->input, stream, NULL);
+    AVRational fps = av_guess_frame_rate(decoder->input, stream, NULL);
+    int mirror = 0;
+    int angle = rotation(stream, NULL, &mirror);
     *out = (MediaInfo){
         avcodec_get_name(video->codec_id),
         avcodec_profile_name(video->codec_id, video->profile),
         video->width, video->height,
         codec && find_software_decoder(codec),
+        stream->index, sar.num, sar.den, angle, mirror, fps.num, fps.den,
+        video->bit_rate, tag(decoder->input->metadata, "title"),
+        av_color_primaries_name(video->color_primaries), av_color_transfer_name(video->color_trc),
+        av_color_space_name(video->color_space), av_color_range_name(video->color_range),
+        decoder->input->nb_streams, decoder->input->nb_chapters,
     };
     if (!codec)
         return;
@@ -554,18 +745,19 @@ void vp_device_free(AVBufferRef **device) {
 }
 
 int vp_start(Decoder *decoder, int audio, AVBufferRef *device, int shared_vulkan) {
-    if (decoder->codec[0] || decoder->hardware)
+    if (decoder->codec[0] || decoder->codec[1] || decoder->hardware ||
+        (decoder->stream[0] < 0 && (!audio || device)))
         return AVERROR(EINVAL);
     if (device && !(decoder->hardware = av_buffer_ref(device)))
         return AVERROR(ENOMEM);
     decoder->shared_vulkan = shared_vulkan;
     decoder->vaapi_requested = device_type(decoder) == AV_HWDEVICE_TYPE_VAAPI;
-    int result = open_codec(decoder, 0, AVMEDIA_TYPE_VIDEO);
+    int result = decoder->stream[0] < 0 ? 0 : open_codec(decoder, 0, AVMEDIA_TYPE_VIDEO);
     if (result < 0)
         return result;
     if (audio) {
         result = open_codec(decoder, 1, AVMEDIA_TYPE_AUDIO);
-        if (result < 0 && result != AVERROR_STREAM_NOT_FOUND)
+        if (result < 0 && (result != AVERROR_STREAM_NOT_FOUND || decoder->stream[0] < 0 || decoder->requested_audio >= 0))
             return result;
     }
     decoder->packet = av_packet_alloc();
@@ -586,12 +778,18 @@ int64_t vp_duration(const Decoder *decoder) {
 }
 
 int vp_seek(Decoder *decoder, int64_t position) {
-    int stream = decoder->stream[0];
+    if (!decoder->packet)
+        return AVERROR(EINVAL);
+    int stream = decoder->stream[0] < 0 ? decoder->stream[1] : decoder->stream[0];
+    // Reconstruct captions spanning the target, including bitmap composition state.
+    if (decoder->subtitle >= 0)
+        position = position > 10000000 ? position - 10000000 : 0;
     int64_t timestamp = av_rescale_q(av_sat_add64(decoder->origin, position),
         AV_TIME_BASE_Q, decoder->input->streams[stream]->time_base);
     int result = av_seek_frame(decoder->input, stream, timestamp, AVSEEK_FLAG_BACKWARD);
     if (result < 0)
         return result;
+    clear_embedded(&decoder->captions);
     clear_probe_packets(decoder);
     av_packet_unref(decoder->packet);
     av_frame_unref(decoder->frame);
@@ -607,8 +805,98 @@ int vp_seek(Decoder *decoder, int64_t position) {
     return 0;
 }
 
-/* 0 EOF, 1 video, 2 audio. The frame remains valid through the next call. */
+int vp_audio_index(const Decoder *decoder) {
+    return decoder->codec[1] ? decoder->stream[1] : -1;
+}
+
+int vp_input_error(const Decoder *decoder) {
+    const AVIOContext *io = decoder->input->pb;
+    return io ? io->error : 0;
+}
+
+int vp_can_seek(const Decoder *decoder) {
+    return decoder->input->pb && (decoder->input->pb->seekable & AVIO_SEEKABLE_NORMAL);
+}
+
+/* Slot 0 is video, 1 audio and 2 subtitles. Keep the old codec until the
+ * replacement has opened and the demuxer has accepted the seek. */
+int vp_select_track(Decoder *d, int slot, int index, int64_t position) {
+    if (!d->packet || slot < 0 || slot > 2)
+        return AVERROR(EINVAL);
+    if (slot == 2 && index == -1) {
+        clear_embedded(&d->captions);
+        d->subtitle = -1;
+        return 0;
+    }
+    if ((unsigned)index >= d->input->nb_streams)
+        return AVERROR_STREAM_NOT_FOUND;
+    if (slot != 2 && !vp_can_seek(d))
+        return AVERROR(ESPIPE);
+    AVStream *stream = d->input->streams[index];
+    enum AVMediaType kind = stream->codecpar->codec_type;
+    if (slot == 2) {
+        if (kind != AVMEDIA_TYPE_SUBTITLE || !supported_subtitle(stream->codecpar->codec_id))
+            return AVERROR(ENOSYS);
+        /* On live inputs only future caption packets are available. */
+        int old = d->subtitle;
+        d->subtitle = index;
+        int result = vp_can_seek(d) ? vp_seek(d, position) : 0;
+        if (result < 0) d->subtitle = old;
+        else clear_embedded(&d->captions);
+        return result;
+    }
+    if (!d->codec[slot] || kind != (slot ? AVMEDIA_TYPE_AUDIO : AVMEDIA_TYPE_VIDEO) ||
+        (stream->disposition & AV_DISPOSITION_ATTACHED_PIC))
+        return AVERROR_STREAM_NOT_FOUND;
+    const AVCodec *old_video = d->video_codec;
+    int old_audio = d->requested_audio;
+    int old_index = d->stream[slot];
+    int old_format_error = d->hardware_format_unavailable;
+    AVCodecContext *old = d->codec[slot];
+    if (slot)
+        d->requested_audio = index;
+    else
+        d->video_codec = avcodec_find_decoder(stream->codecpar->codec_id);
+    d->stream[slot] = index;
+    d->codec[slot] = NULL;
+    int result = open_codec(d, slot, kind);
+    if (result >= 0)
+        result = vp_seek(d, position);
+    if (result < 0) {
+        avcodec_free_context(&d->codec[slot]);
+        d->codec[slot] = old;
+        d->stream[slot] = old_index;
+        d->video_codec = old_video;
+        d->requested_audio = old_audio;
+        d->hardware_format_unavailable = old_format_error;
+        return result;
+    }
+    avcodec_free_context(&old);
+    return 0;
+}
+
+/* Copy the text in Rust before the next vp_next call releases this packet. */
+const uint8_t *vp_subtitle(const Decoder *decoder, int *size, int *ass) {
+    AVPacket *packet = decoder->packet;
+    enum AVCodecID id = decoder->input->streams[decoder->subtitle]->codecpar->codec_id;
+    *ass = id == AV_CODEC_ID_ASS;
+    *size = packet->size;
+    if (id == AV_CODEC_ID_MOV_TEXT) {
+        if (*size < 2)
+            return NULL;
+        int n = packet->data[0] * 256 + packet->data[1];
+        if (n > *size - 2)
+            return NULL;
+        *size = n;
+        return packet->data + 2;
+    }
+    return packet->data;
+}
+
+/* 0 EOF, 1 video, 2 audio, 3 subtitle. The frame remains valid through the next call. */
 int vp_next(Decoder *decoder, FrameInfo *info) {
+    av_packet_unref(decoder->packet);
+    av_frame_unref(decoder->readback);
     av_frame_unref(decoder->frame);
     for (;;) {
         if (decoder->active >= 0) {
@@ -626,8 +914,24 @@ int vp_next(Decoder *decoder, FrameInfo *info) {
                     frame->best_effort_timestamp == AV_NOPTS_VALUE ? INT64_MIN :
                         av_sat_sub64(av_rescale_q(frame->best_effort_timestamp, time_base, AV_TIME_BASE_Q),
                             decoder->origin),
-                    av_rescale_q(frame->duration, time_base, AV_TIME_BASE_Q)
+                    av_rescale_q(frame->duration, time_base, AV_TIME_BASE_Q), 0, 0, 0, 0, 0, 0, .hdr = { .min_luma = 0 }
                 };
+                if (!slot) {
+                    AVStream *stream = decoder->input->streams[decoder->stream[0]];
+                    AVRational sar = av_guess_sample_aspect_ratio(decoder->input, stream, frame);
+                    info->sar_num = sar.num;
+                    info->sar_den = sar.den;
+                    info->rotation = rotation(stream, frame, &info->mirrored);
+                    mastering(stream,frame,info);
+                    if (frame->colorspace == AVCOL_SPC_UNSPECIFIED)
+                        info->matrix = stream->codecpar->color_space;
+                    if (frame->color_range == AVCOL_RANGE_UNSPECIFIED)
+                        info->full_range = stream->codecpar->color_range == AVCOL_RANGE_JPEG;
+                    info->primaries = frame->color_primaries == AVCOL_PRI_UNSPECIFIED ?
+                        stream->codecpar->color_primaries : frame->color_primaries;
+                    info->transfer = frame->color_trc == AVCOL_TRC_UNSPECIFIED ?
+                        stream->codecpar->color_trc : frame->color_trc;
+                }
                 return slot + 1;
             }
             if (result != AVERROR(EAGAIN) && result != AVERROR_EOF)
@@ -654,6 +958,16 @@ int vp_next(Decoder *decoder, FrameInfo *info) {
         if (result < 0)
             return result;
         int index = decoder->packet->stream_index;
+        if (decoder->subtitle >= 0 && index == decoder->subtitle && decoder->packet->pts != AV_NOPTS_VALUE &&
+            decoder->packet->size > 0 && decoder->packet->size <= 16777216) {
+            AVRational tb = decoder->input->streams[index]->time_base;
+            info->pts = av_sat_sub64(av_rescale_q(decoder->packet->pts, tb, AV_TIME_BASE_Q),decoder->origin);
+            info->duration = av_rescale_q(decoder->packet->duration, tb, AV_TIME_BASE_Q);
+            result = caption_packet(&decoder->captions,decoder->input,decoder->packet,info->pts,info->duration);
+            if (result) return result;
+            av_packet_unref(decoder->packet);
+            continue;
+        }
         int slot = index == decoder->stream[0] ? 0 : index == decoder->stream[1] ? 1 : -1;
         if (slot >= 0)
             result = avcodec_send_packet(decoder->codec[slot], decoder->packet);
@@ -890,11 +1204,11 @@ fail:
 }
 #endif
 
-int vp_rgba(Decoder *decoder, uint8_t *destination, int stride, int width, int height) {
+static int cpu_frame(Decoder *decoder, AVFrame **out) {
     AVFrame *frame = decoder->frame;
     if (!vp_native_frame(decoder))
         return AVERROR(EINVAL);
-    if (frame->hw_frames_ctx) {
+    if (frame->hw_frames_ctx && !decoder->readback->data[0]) {
         av_frame_unref(decoder->readback);
         int result = av_hwframe_transfer_data(decoder->readback, frame, 0);
         if (result < 0)
@@ -904,8 +1218,62 @@ int vp_rgba(Decoder *decoder, uint8_t *destination, int stride, int width, int h
         result = av_frame_copy_props(decoder->readback, frame);
         if (result < 0)
             return result;
-        frame = decoder->readback;
     }
+    *out = frame->hw_frames_ctx ? decoder->readback : frame;
+    return 0;
+}
+
+/* Pack 4:2:0 planes for two GPU uploads. Return bytes per component, or
+ * zero for formats handled by the generic RGBA conversion. */
+int vp_planes(Decoder *decoder, uint8_t *dst, size_t capacity, int width, int height) {
+    AVFrame *f;
+    int ret = cpu_frame(decoder, &f);
+    if (ret < 0)
+        return ret;
+    if (width <= 0 || height <= 0 || f->width != width || f->height != height)
+        return AVERROR(EINVAL);
+    int planar = f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P ||
+                 f->format == AV_PIX_FMT_YUV420P10LE;
+    if (!planar && f->format != AV_PIX_FMT_NV12 && f->format != AV_PIX_FMT_P010LE)
+        return 0;
+    int bytes = f->format == AV_PIX_FMT_P010LE || f->format == AV_PIX_FMT_YUV420P10LE ? 2 : 1;
+    size_t cw = ((size_t)width + 1) / 2, ch = ((size_t)height + 1) / 2;
+    if (!dst)
+        return bytes;
+    if ((uint64_t)width * height + 2 * (uint64_t)cw * ch > capacity / bytes)
+        return AVERROR(EINVAL);
+    for (int y = 0; y < height; y++) {
+        memcpy(dst, f->data[0] + (ptrdiff_t)y * f->linesize[0], (size_t)width * bytes);
+        dst += (size_t)width * bytes;
+    }
+    for (size_t y = 0; y < ch; y++) {
+        const uint8_t *u = f->data[1] + (ptrdiff_t)y * f->linesize[1];
+        if (planar) {
+            const uint8_t *v = f->data[2] + (ptrdiff_t)y * f->linesize[2];
+            if (bytes == 1) {
+                for (size_t x = 0; x < cw; x++) {
+                    dst[2*x] = u[x];
+                    dst[2*x+1] = v[x];
+                }
+            } else {
+                for (size_t x = 0; x < cw; x++) {
+                    memcpy(dst + 4*x, u + x*2, 2);
+                    memcpy(dst + 4*x+2, v + x*2, 2);
+                }
+            }
+        } else {
+            memcpy(dst, u, 2*cw*bytes);
+        }
+        dst += 2*cw*bytes;
+    }
+    return f->format == AV_PIX_FMT_P010LE ? 3 : bytes;
+}
+
+int vp_rgba(Decoder *decoder, uint8_t *destination, int stride, int width, int height) {
+    AVFrame *frame;
+    int status = cpu_frame(decoder, &frame);
+    if (status < 0)
+        return status;
     int result = av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED);
     if (result < 0)
         return result;
@@ -930,20 +1298,23 @@ int vp_rgba(Decoder *decoder, uint8_t *destination, int stride, int width, int h
     return result < 0 ? result : result == frame->height ? 0 : AVERROR(EINVAL);
 }
 
-/* Call with a null output for an upper bound in stereo sample frames. */
-int vp_audio(Decoder *decoder, float *output, int capacity, int flush, int output_rate) {
+/* Call with a null output for an upper bound in output sample frames. */
+int vp_audio(Decoder *decoder, float *output, int capacity, int flush, int output_rate, int channels) {
+    if (flush && decoder->resampler && channels != decoder->output_channels)
+        return AVERROR(EINVAL);
     const AVFrame *frame = decoder->frame;
-    if (!flush && (!decoder->resampler || output_rate != decoder->output_rate ||
+    if (!flush && (!decoder->resampler || output_rate != decoder->output_rate || channels != decoder->output_channels ||
         frame->format != decoder->previous_format ||
         frame->sample_rate != decoder->previous_rate ||
         av_channel_layout_compare(&frame->ch_layout, &decoder->previous_layout))) {
-        AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+        AVChannelLayout layout;
+        av_channel_layout_default(&layout, channels);
         swr_free(&decoder->resampler);
         av_channel_layout_uninit(&decoder->previous_layout);
         int result = av_channel_layout_copy(&decoder->previous_layout, &frame->ch_layout);
         if (result < 0)
             return result;
-        result = swr_alloc_set_opts2(&decoder->resampler, &stereo, AV_SAMPLE_FMT_FLT, output_rate,
+        result = swr_alloc_set_opts2(&decoder->resampler, &layout, AV_SAMPLE_FMT_FLT, output_rate,
             &decoder->previous_layout, frame->format, frame->sample_rate, 0, NULL);
         if (result < 0)
             return result;
@@ -953,6 +1324,7 @@ int vp_audio(Decoder *decoder, float *output, int capacity, int flush, int outpu
         decoder->previous_format = frame->format;
         decoder->previous_rate = frame->sample_rate;
         decoder->output_rate = output_rate;
+        decoder->output_channels = channels;
     }
     if (!decoder->resampler)
         return 0;

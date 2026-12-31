@@ -24,6 +24,18 @@ fn parse_option(input: &str) -> Result<(String, String), String> {
 pub struct MediaArgs {
     /// Local media path or FFmpeg URL, such as https://example.com/video.mp4.
     pub source: PathBuf,
+    /// UTF-8 SRT or ASS file.
+    #[arg(long, conflicts_with = "subtitle_stream")]
+    pub subtitle_file: Option<PathBuf>,
+    /// Absolute embedded text subtitle stream index.
+    #[arg(long)]
+    pub subtitle_stream: Option<u32>,
+    /// Absolute video stream index.
+    #[arg(long)]
+    pub video_stream: Option<u32>,
+    /// Absolute audio stream index.
+    #[arg(long)]
+    pub audio_stream: Option<u32>,
     /// HTTP Referer field.
     #[arg(long, value_name = "URL")]
     pub referer: Option<String>,

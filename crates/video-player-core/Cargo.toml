@@ -10,13 +10,18 @@ name = "video_player_core"
 path = "src/lib.rs"
 
 [features]
-default = []
+serde = ["dep:serde"]
+ass = []
+icc = []
+default = ["audio"]
+audio = ["dep:rodio"]
 tracing = ["dep:tracing"]
 
 [dependencies]
+serde = {version="1",features=["derive"], optional=true}
 ash = "0.38"
 libc = "0.2"
-rodio = { version = "0.21.1", default-features = false, features = ["playback"] }
+rodio = { optional = true, version = "0.21.1", default-features = false, features = ["playback"] }
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 

@@ -3,7 +3,7 @@ use std::{ffi::CString, path::Path, time::Duration};
 use crate::{Decoder, Error, HardwareBackend};
 
 /// Metadata for the video stream selected by FFmpeg during probing.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VideoStreamInfo {
     /// FFmpeg's codec name, such as `h264`, `hevc`, or `av1`.
     pub codec: String,
@@ -11,6 +11,107 @@ pub struct VideoStreamInfo {
     pub profile: Option<String>,
     /// Probed width and height in pixels, if known.
     pub dimensions: Option<(u32, u32)>,
+    /// Global video stream index, absent on audio-only inputs.
+    pub index: Option<u32>,
+    /// Container title.
+    pub title: Option<String>,
+    /// Estimated frame rate as a rational.
+    pub frame_rate: Option<(u32, u32)>,
+    /// Video bitrate in bits per second when declared.
+    pub bit_rate: Option<u64>,
+    /// Pixel width divided by pixel height.
+    pub sample_aspect_ratio: Option<(u32, u32)>,
+    /// Clockwise display rotation in degrees (quarter turns only).
+    pub rotation: u16,
+    /// Reflect horizontally after rotation.
+    pub mirrored: bool,
+    /// Color primaries name.
+    pub primaries: Option<String>,
+    /// Transfer function name.
+    pub transfer: Option<String>,
+    /// Matrix coefficients name.
+    pub matrix: Option<String>,
+    /// Color range name.
+    pub range: Option<String>,
+    /// All container streams, in index order.
+    pub tracks: Vec<TrackInfo>,
+    /// Chapter intervals relative to playback start.
+    pub chapters: Vec<Chapter>,
+}
+
+/// Container stream metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackInfo {
+    /// Absolute FFmpeg stream index.
+    pub index: u32,
+    /// FFmpeg media type, such as video, audio or subtitle.
+    pub kind: String,
+    /// Codec name.
+    pub codec: String,
+    /// Track title.
+    pub title: Option<String>,
+    /// Language tag.
+    pub language: Option<String>,
+    /// Audio channel count, zero for other streams.
+    pub channels: u32,
+    /// Audio sampling frequency in Hz.
+    pub sample_rate: u32,
+    /// Default stream disposition.
+    pub preferred: bool,
+    /// Eligible for selection by media type (excludes cover art and unsupported codecs).
+    pub selectable: bool,
+}
+
+/// A track change using absolute container stream indices.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Track {
+    /// Select a video stream.
+    Video(u32),
+    /// Select an audio stream.
+    Audio(u32),
+    /// Select an embedded subtitle.
+    Subtitle(u32),
+    /// Restore the external subtitle supplied when opening.
+    ExternalSubtitle,
+    /// Hide subtitles.
+    SubtitlesOff,
+}
+
+/// The streams actually in use by an open decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActiveTracks {
+    /// Current video index, absent for audio-only sources.
+    pub video: Option<u32>,
+    /// Current audio index, absent when disabled.
+    pub audio: Option<u32>,
+    /// Embedded subtitle, external subtitle or subtitles off.
+    pub subtitle: Track,
+    /// An external file is available for reselection.
+    pub has_external: bool,
+    /// The current demuxer supports normal seeking.
+    pub seekable: bool,
+}
+
+impl ActiveTracks {
+    /// True if the given menu option is active.
+    pub fn contains(self, track: Track) -> bool {
+        match track {
+            Track::Video(i) => self.video == Some(i),
+            Track::Audio(i) => self.audio == Some(i),
+            _ => self.subtitle == track,
+        }
+    }
+}
+
+/// Named chapter interval in playback time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Chapter {
+    /// Chapter title.
+    pub title: Option<String>,
+    /// Inclusive start.
+    pub start: Duration,
+    /// Exclusive end.
+    pub end: Duration,
 }
 
 /// Decoder capabilities reported by the FFmpeg shim for one input.
@@ -85,6 +186,18 @@ impl DecodeMethod {
 /// option is available through [`with_option`](Self::with_option).
 #[derive(Clone, Debug, Default)]
 pub struct InputOptions {
+    /// Optional SDR monitor transform. Ignored for passthrough.
+    pub display_profile: Option<crate::DisplayProfile>,
+    /// Absolute index of an embedded subtitle stream.
+    pub subtitle_stream: Option<u32>,
+    /// Local UTF-8 SRT or ASS file, mutually exclusive with subtitle_stream.
+    pub subtitle_file: Option<std::path::PathBuf>,
+    /// Optional FFmpeg interrupt signal for opening and subsequent reads.
+    pub cancellation: Option<CancellationToken>,
+    /// Absolute video stream index. Defaults to FFmpeg selection.
+    pub video_stream: Option<u32>,
+    /// Absolute audio stream index. Defaults to FFmpeg selection.
+    pub audio_stream: Option<u32>,
     /// Arbitrary FFmpeg input option in application order.
     pub options: Vec<(String, String)>,
     /// Referer request field, folded into the `headers` option.
@@ -362,6 +475,107 @@ impl MediaInput {
     }
 }
 
+/// Cloneable one-way signal for interruptible FFmpeg I/O.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(pub(crate) std::sync::Arc<CancelState>);
+
+#[derive(Debug, Default)]
+pub(crate) struct CancelState {
+    flag: std::sync::atomic::AtomicBool,
+    parent: Option<CancellationToken>,
+}
+impl CancelState {
+    pub(crate) fn cancelled(&self) -> bool {
+        let mut current = self;
+        loop {
+            if current.flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return true;
+            }
+            let Some(parent) = &current.parent else {
+                return false;
+            };
+            current = &parent.0;
+        }
+    }
+}
+
+impl CancellationToken {
+    /// Child cancellation leaves the parent and other playback sessions running.
+    pub fn child(&self) -> Self {
+        Self(std::sync::Arc::new(CancelState {
+            parent: Some(self.clone()),
+            ..Default::default()
+        }))
+    }
+
+    /// Interrupt current and future reads using this token.
+    pub fn cancel(&self) {
+        self.0
+            .flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled()
+    }
+}
+
+// Only the worker below can construct this wrapper. Ownership of an unopened
+// decoder's demuxer moves once, before any GPU context or audio sink exists.
+struct Probed(MediaInput);
+unsafe impl Send for Probed {}
+
+/// Background demuxer open and stream discovery. Dropping a pending probe cancels it.
+pub struct MediaProbe {
+    token: CancellationToken,
+    task: Option<std::thread::JoinHandle<Result<Probed, Error>>>,
+}
+
+impl MediaProbe {
+    /// Open on a worker. A supplied cancellation token also applies during playback.
+    pub fn start(path: impl AsRef<Path>, mut options: InputOptions) -> Result<Self, Error> {
+        let path = path.as_ref().to_owned();
+        let token = options
+            .cancellation
+            .get_or_insert_with(Default::default)
+            .clone();
+        let task = std::thread::Builder::new()
+            .name("media-probe".into())
+            .spawn(move || MediaInput::open_with_options(path, &options).map(Probed))?;
+        Ok(Self {
+            token,
+            task: Some(task),
+        })
+    }
+
+    /// Request cancellation without waiting for FFmpeg to return.
+    pub fn cancel(&self) {
+        self.token.cancel();
+    }
+
+    /// Return the result once, without waiting for a pending probe.
+    pub fn try_finish(&mut self) -> Option<Result<MediaInput, Error>> {
+        if !self.task.as_ref()?.is_finished() {
+            return None;
+        }
+        Some(
+            self.task
+                .take()?
+                .join()
+                .unwrap_or(Err(Error::Configuration("probe worker panicked")))
+                .map(|p| p.0),
+        )
+    }
+}
+
+impl Drop for MediaProbe {
+    fn drop(&mut self) {
+        if self.task.is_some() {
+            self.cancel();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +591,18 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn child_cancellation_is_isolated_but_inherits_shutdown() {
+        let parent = CancellationToken::default();
+        let old = parent.child();
+        let next = parent.child();
+        old.cancel();
+        assert!(old.is_cancelled());
+        assert!(!parent.is_cancelled() && !next.is_cancelled());
+        parent.cancel();
+        assert!(next.is_cancelled());
     }
 
     #[test]

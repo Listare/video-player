@@ -92,9 +92,9 @@ use iced_widget::{
 
 use crate::{DefaultSelectionHooks, MediaInput, Player, PlayerRequest, SelectionHooks};
 
-// iced creates the compositor on the event-loop thread. The player also
-// stays on that thread because it owns the audio stream.
+// Only synchronous mode prepares a native player on the event-loop thread.
 thread_local! {
+    static BACKGROUND: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static REQUEST: RefCell<Option<PlayerRequest>> = const { RefCell::new(None) };
     static PREPARED: RefCell<Option<Result<Player, String>>> = const { RefCell::new(None) };
     static SELECTION_HOOKS: RefCell<Option<Box<dyn SelectionHooks>>> = const { RefCell::new(None) };
@@ -105,6 +105,15 @@ thread_local! {
 /// with [`take_player`].
 pub fn run<R>(request: PlayerRequest, run: impl FnOnce() -> R) -> R {
     run_with_hooks(request, DefaultSelectionHooks, run)
+}
+
+/// Create just the presentation device. Build a background VideoPlayer from
+/// [`request`] in the application instead of calling [`take_player`].
+pub fn run_background<R>(request: PlayerRequest, run: impl FnOnce() -> R) -> R {
+    BACKGROUND.set(true);
+    let result = self::run(request, run);
+    BACKGROUND.set(false);
+    result
 }
 
 /// Like [`run`], with application decoder-selection hooks.
@@ -164,7 +173,14 @@ impl Compositor {
             .surface_adapters(&instance, &surface)
             .await?;
         let descriptor = wgpu::DeviceDescriptor::default();
-        let (player, adapter, device, queue) = {
+        let (player, adapter, device, queue) = if BACKGROUND.get() {
+            let adapter = adapters.first().ok_or("no presentation adapter")?.clone();
+            let (device, queue) = input
+                .selection
+                .request_render_device(&adapter, &descriptor)
+                .await?;
+            (None, adapter, device, queue)
+        } else {
             let mut hooks = SELECTION_HOOKS.with_borrow_mut(Option::take);
             let prepared = match MediaInput::open_with_options(&input.source, &input.media) {
                 Ok(media) => {
@@ -196,7 +212,7 @@ impl Compositor {
                     let player = opened.into_player();
                     let device = player.device().clone();
                     let queue = player.queue().clone();
-                    (Ok(player), adapter, device, queue)
+                    (Some(Ok(player)), adapter, device, queue)
                 }
                 Err(error) => {
                     // Keep the iced error screen available even if playback could not start.
@@ -205,7 +221,7 @@ impl Compositor {
                     };
                     let adapter = adapter.clone();
                     let (device, queue) = adapter.request_device(&descriptor).await?;
-                    (Err(error.to_string()), adapter, device, queue)
+                    (Some(Err(error.to_string())), adapter, device, queue)
                 }
             }
         };
@@ -238,7 +254,7 @@ impl Compositor {
             settings.antialiasing,
             shell,
         );
-        PREPARED.set(Some(player));
+        PREPARED.set(player);
         Ok(Self {
             instance,
             adapter,
